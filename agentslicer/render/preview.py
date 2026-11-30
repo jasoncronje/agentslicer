@@ -5,6 +5,7 @@ Views:
   top    looking down
   front  looking from the front (-Y)
   layer  one layer, top-down, with seams marked
+  plate  the whole bed from above, with every part labelled where it sits
 """
 
 from __future__ import annotations
@@ -230,6 +231,58 @@ def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
     plt.close(fig)
     return {"image": str(out), "view": view, "layer": layer, "features_shown": shown,
             "seams_on_layer": len(seams) if view == "layer" else None}
+
+
+def render_plate(tp: Toolpath, out: Path, bed: dict, objects: list[dict] | None = None,
+                 plate: int = 1, plates: int = 1, size: int = 1100) -> dict:
+    """Top-down view of the whole bed: outline, 32 mm grid, excluded areas, the parts'
+    toolpaths, and each object's name at its position (objects: Orca's plate_N.json
+    bbox_objects). bed: slicer.layout.bed()."""
+    from matplotlib.patches import Rectangle
+
+    keep = _select(tp, None, internal=False)
+    idx = np.nonzero(keep)[0]
+    lines, depth = _project(tp.seg[idx], "top")
+    order = np.argsort(depth)
+    lines, idx = lines[order], idx[order]
+    cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
+
+    (x0, x1), (y0, y1) = bed["x"], bed["y"]
+    fig = plt.figure(figsize=(size / 100, size / 100), dpi=100, facecolor=BG)
+    ax = fig.add_axes([0.04, 0.08, 0.92, 0.86])
+    ax.set_facecolor(BG)
+    ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor="#2b2d31",
+                           edgecolor="#9a9ca3", lw=1.5, zorder=0))
+    for g in np.arange(x0 + 32, x1, 32):
+        ax.plot([g, g], [y0, y1], color="#3a3c42", lw=0.8, zorder=0.5)
+    for g in np.arange(y0 + 32, y1, 32):
+        ax.plot([x0, x1], [g, g], color="#3a3c42", lw=0.8, zorder=0.5)
+    for a, b, c, d in bed.get("exclude", []):
+        ax.add_patch(Rectangle((a, b), c - a, d - b, facecolor="none", edgecolor="#d62728",
+                               hatch="//", lw=1, zorder=0.6))
+    ax.add_collection(LineCollection(lines, colors=list(cols[tp.feature[idx]]), linewidths=0.9,
+                                     capstyle="round", zorder=1))
+    for o in objects or []:
+        bx0, by0, bx1, by1 = o["bbox"]
+        ax.text((bx0 + bx1) / 2, (by0 + by1) / 2, o["name"].removesuffix(".stl"),
+                color="#ffffff", fontsize=8, ha="center", va="center", zorder=3,
+                bbox=dict(facecolor="#000000", alpha=0.55, edgecolor="none", pad=1.5))
+    ax.set_xlim(x0 - 4, x1 + 4)
+    ax.set_ylim(y0 - 4, y1 + 4)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    title = f"Plate {plate}" + (f" of {plates}" if plates > 1 else "")
+    title += f"  ·  {len(objects or [])} objects  ·  bed {x1 - x0:g} x {y1 - y0:g} mm"
+    fig.text(0.02, 0.965, title, color="#e6e6e6", fontsize=13, va="top")
+    if plates > 1:
+        fig.text(0.98, 0.965, f"{plates - 1} more plate(s) in this file", color="#ff6b6b",
+                 fontsize=12, va="top", ha="right")
+    fig.text(0.02, 0.03, "front of the printer", color="#9a9ca3", fontsize=10)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, facecolor=BG)
+    plt.close(fig)
+    return {"image": str(out), "view": "plate", "plate": plate, "plates": plates,
+            "objects": [o["name"] for o in objects or []]}
 
 
 def _shade(hex_color: str, s: float) -> tuple[float, float, float]:

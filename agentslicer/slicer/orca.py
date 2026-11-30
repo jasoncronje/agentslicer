@@ -88,6 +88,8 @@ NOT_CARRIED = {"compatible_printers", "compatible_printers_condition", "inherits
 
 
 def _norm(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
     if isinstance(v, list):
         v = v[0] if len(v) == 1 else ",".join(map(str, v))
     return str(v).strip() if v is not None else None
@@ -137,6 +139,11 @@ def project_process_settings(path: Path) -> dict:
         if not _is_intent(key, catalog):
             continue
         v = _norm(value)
+        allowed = [a["value"] for a in catalog.get(key, {}).get("values") or []]
+        if allowed and v not in allowed:
+            continue  # e.g. another slicer's or an older Orca's value: the CLI rejects it
+        if not _in_range(v, catalog.get(key, {})):
+            continue  # e.g. -1 as "auto" from another slicer; Orca's CLI rejects it
         if have_base:
             ref = profile_value("process", base, key)
             if ref is None:  # not set in the profile chain: Orca's default applies
@@ -145,6 +152,18 @@ def project_process_settings(path: Path) -> dict:
                 continue
         out[key] = v
     return out
+
+
+def _in_range(v: str, spec: dict) -> bool:
+    lo, hi = spec.get("min"), spec.get("max")
+    if lo is None and hi is None or spec.get("type") not in ("int", "float", "percent",
+                                                              "float or percent"):
+        return True
+    try:
+        nums = [float(x.rstrip("%")) for x in v.split(",")]
+    except ValueError:
+        return True
+    return all((lo is None or n >= lo) and (hi is None or n <= hi) for n in nums)
 
 
 def _model_id(machine_profile: str) -> str:
@@ -169,7 +188,8 @@ def _flag(key: str, value) -> list[str]:
 def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
                  filaments: list[str], bed_type: str = "supertack",
                  overrides: dict | None = None, arrange: bool = True,
-                 orient: bool = False, timeout: int = 600) -> dict:
+                 orient: bool = False, arrange_rotations: bool = False,
+                 timeout: int = 600) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     name = Path(models[0]).stem + ".gcode.3mf"
     out_3mf = out_dir / name
@@ -187,8 +207,10 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
            # reach result.json on Linux; its log has them on every platform.
            "--debug", "2", "--logfile", str(out_dir / "orca.log")]
     (out_dir / "orca.log").unlink(missing_ok=True)
-    if arrange:
-        cmd += ["--arrange", "1"]
+    # --arrange 0 keeps every object where the input file puts it
+    cmd += ["--arrange", "1" if arrange else "0"]
+    if arrange and arrange_rotations:
+        cmd += _flag("allow_rotations", True)
     if orient:
         cmd += ["--orient", "1"]
     for k, v in (overrides or {}).items():
@@ -248,6 +270,13 @@ def slice_info(path: Path) -> dict:
         info = z.read("Metadata/slice_info.config").decode()
         cfg = json.loads(z.read("Metadata/project_settings.config"))
         names = z.namelist()
+        plate_objects = {}
+        for n in names:
+            m = re.fullmatch(r"Metadata/plate_(\d+)\.json", n)
+            if m:
+                objs = json.loads(z.read(n)).get("bbox_objects", [])
+                plate_objects[int(m.group(1))] = [o.get("name") for o in objs]
+        plate_objects = dict(sorted(plate_objects.items()))
 
     def meta(key):
         m = re.search(rf'key="{key}" value="([^"]*)"', info)
@@ -261,6 +290,7 @@ def slice_info(path: Path) -> dict:
         "print_time": f"{secs // 3600}h {secs % 3600 // 60}m",
         "weight_g": float(meta("weight") or 0),
         "plates": sum(1 for n in names if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)),
+        "plate_objects": plate_objects,
         "filaments": [{"slot": int(f["id"]), "type": f.get("type"), "color": f.get("color"),
                        "used_g": float(f.get("used_g", 0)), "used_m": float(f.get("used_m", 0))}
                       for f in filaments],

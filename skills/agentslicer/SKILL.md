@@ -34,21 +34,32 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    `.3mf` (MakerWorld downloads), the maker's own print settings (supports,
    walls, infill, seam...) are kept by default and listed in `kept_from_model`:
    tell the user, and don't drop them unless asked.
-4. **Show the user the preview.** `slice` returns an iso preview image and its
-   path (`preview_image`). Always put it in your reply as a Markdown image with
-   that absolute path, e.g. `![preview](/abs/path.png)`, so the user sees what
-   will print before deciding. Do the same for any `preview` you discuss.
-5. **Supports.** Never tell the user a part "doesn't need support" from
+4. **Show the user the previews.** `slice` returns an iso preview of the
+   toolpaths (`preview_image`) and a plate view of the whole bed with each part
+   labelled where it sits (`plate_image`). Always put both in your reply as
+   Markdown images with their absolute paths, e.g. `![plate](/abs/path.png)`,
+   so the user sees what will print before deciding. Do the same for any
+   `preview` you discuss.
+5. **Plate layout.** Several parts are arranged by Orca by default. If `slice`
+   returns `plate_warning` (Orca put some parts on plate 2+), tell the user and,
+   when they want one plate, re-slice with `arrange="pack"` (tight packing onto
+   one plate; lower `spacing`, default 3 mm, packs tighter) or exact
+   `placements`. To lay out a plate yourself, call `plate_layout(models)` for
+   the bed size and each part's footprint, then
+   `slice(models, placements=[{"x", "y", "rotation"}, ...])`, one entry per
+   part in `plate_layout`'s order. `arrange="off"` keeps a 3MF's own layout.
+   Check the plate view before printing.
+6. **Supports.** Never tell the user a part "doesn't need support" from
    overhang counts in `analyze_print`; they can't show that. Orca's own check is
    authoritative. If `slice` returns `needs_support: true` (Orca's own check found
    floating regions, a cantilever or large overhangs with support off), never
    just print it: tell the user, then re-slice with
    `overrides={"enable_support": "1"}` (or re-orient) and show the new preview.
    Also read every `orca_warnings` entry and pass it on.
-6. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
-   layer) and `preview` (iso, top, or a single layer). Fix problems with
+7. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
+   layer) and `preview` (iso, top, plate, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
-7. `plan_ams_mapping` to show which spool each filament will use; resolve any
+8. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%) with the user.
 
 ## Finding settings

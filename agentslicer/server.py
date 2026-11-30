@@ -23,6 +23,7 @@ from agentslicer.bridge.bambu import Printer, summarize
 from agentslicer.bridge.monitor import Monitor
 from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
+from agentslicer.slicer import layout
 from agentslicer.slicer import orca
 from agentslicer.slicer import settings as slicer_settings
 
@@ -34,7 +35,7 @@ mcp = MCPServer(
     name="agentslicer",
     instructions=(
         "Slice 3D models with OrcaSlicer and control a Bambu Lab printer on the local network. "
-        "Typical flow: list_profiles -> slice (returns a preview image: always show it to the user) -> analyze_print + preview (look for bridges, "
+        "Typical flow: list_profiles -> slice (returns preview images: always show them to the user) -> analyze_print + preview (look for bridges, "
         "overhangs, missing supports) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
@@ -53,7 +54,7 @@ def _readable(fn):
     def wrapper(*a, **kw):
         try:
             return fn(*a, **kw)
-        except (orca.SliceError, orca_printers.PrinterNotFound, RuntimeError, TimeoutError, OSError, KeyError, ValueError) as e:
+        except (orca.SliceError, layout.LayoutError, orca_printers.PrinterNotFound, RuntimeError, TimeoutError, OSError, KeyError, ValueError) as e:
             raise ToolError(f"{type(e).__name__}: {e}") from e
     return wrapper
 
@@ -147,7 +148,9 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
           filaments: list[str] | None = None, bed_type: str = "supertack",
           overrides: dict[str, str] | None = None, auto_orient: bool = False,
           filament_colors: list[str] | None = None,
-          keep_model_settings: bool = True) -> list:
+          keep_model_settings: bool = True, arrange: str = "orca",
+          placements: list[dict] | None = None, spacing: float = 3.0,
+          arrange_rotations: bool = False) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. filaments: one profile per filament slot, default
@@ -163,9 +166,21 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     printer_status; AMS matching uses them (Orca's default is orange #F2754E).
     orca_warnings carries Orca's own slicing warnings; needs_support=true means Orca's
     support check found floating regions, cantilevers or large overhangs while support
-    is off. Returns the output file plus print time, weight and filament use, and an iso
-    preview image of the toolpaths (also saved at preview_image). Always show that
-    image to the user, e.g. as a Markdown image with its absolute path."""
+    is off.
+    Plate layout. arrange: "orca" (default, Orca's own arrange; on a crowded plate it
+    moves what doesn't fit to plate 2+, reported in plate_objects + plate_warning),
+    "pack" (packs every part tightly onto ONE plate by rotated bounding boxes, `spacing`
+    mm apart; fails naming the parts that don't fit), or "off" (keep the positions saved
+    in the files, e.g. a maker's 3MF layout). placements: put each part exactly where
+    you say, one {"x", "y", "rotation"} per part in plate_layout's order (x, y = centre
+    of the footprint in bed mm, rotation = degrees counterclockwise about Z). "pack" and
+    placements read STL/OBJ/3MF, split 3MFs into one part per object, and slice plain
+    meshes: per-object settings and painted supports in a 3MF are not kept (its print
+    settings are). arrange_rotations: let Orca's arrange rotate parts (denser).
+    Returns the output file plus print time, weight and filament use, an iso preview of
+    the toolpaths and a plate view of the whole bed with each part labelled (paths in
+    preview_image / plate_image). Always show both images to the user, e.g. as
+    Markdown images with their absolute paths."""
     out = WORK / "sliced"
     kept = {}
     if keep_model_settings:
@@ -177,9 +192,36 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
             overrides = dict(kept, **(overrides or {}))
     if filament_colors:
         overrides = dict(overrides or {}, filament_colour=";".join(filament_colors))
-    result = orca.slice_models([Path(m) for m in models], out, machine, process,
+    if arrange not in ("orca", "pack", "off"):
+        raise ValueError(f"arrange must be orca, pack or off, not {arrange!r}")
+    paths, laid_out, layout_warnings = [Path(m) for m in models], None, []
+    if placements is not None or arrange == "pack":
+        if auto_orient:
+            raise ValueError("auto_orient changes footprints after placing: orient the "
+                             "parts first, or use arrange='orca'")
+        parts = layout.read_parts(paths)
+        bed = _machine_bed(machine)
+        laid_out = placements if placements is not None else layout.pack(
+            parts, bed, spacing, rotate=True)
+        layout_warnings = layout.check(parts, laid_out, bed)
+        paths = layout.write_placed(parts, laid_out, WORK / "placed")
+    result = orca.slice_models(paths, out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
-                               overrides, orient=auto_orient)
+                               overrides, orient=auto_orient,
+                               arrange=laid_out is None and arrange == "orca",
+                               arrange_rotations=arrange_rotations)
+    if laid_out is not None:
+        result["placements"] = laid_out
+    if layout_warnings:
+        result["layout_warnings"] = layout_warnings
+    if result.get("plates", 1) > 1:
+        extra = "; ".join(f"plate {k}: {layout.counted(v)}"
+                          for k, v in result.get("plate_objects", {}).items() if k != 1)
+        result["plate_warning"] = (
+            f"The parts don't all fit on one plate: {result['plates']} plates. Estimates and "
+            f"previews are plate 1; {extra}. Tell the user; to keep them on "
+            f"one plate re-slice with arrange='pack' (smaller spacing packs tighter) or "
+            f"placements.")
     if kept:
         result["kept_from_model"] = kept
         result["kept_note"] = ("The model's own print settings (as its maker saved them, e.g. "
@@ -191,20 +233,58 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
                             "off. Tell the user before printing; re-slice with overrides "
                             "{'enable_support': '1'} (tree supports are Orca's default style) "
                             "or re-orient, then show the new preview.")
+    images = []
     try:
         img, _ = _render_preview(Path(result["file"]), "iso")
-        result["preview_image"] = str(img)
-        result["show_user"] = f"Show the preview to the user: ![preview]({img})"
-        return [Image(path=img), json.dumps(result)]
-    except Exception as e:  # a slice is still usable without its picture
+        plate_img, _ = _render_preview(Path(result["file"]), "plate")
+        result["preview_image"], result["plate_image"] = str(img), str(plate_img)
+        result["show_user"] = ("Show both previews to the user: "
+                               f"![preview]({img}) ![plate]({plate_img})")
+        images = [Image(path=img), Image(path=plate_img)]
+    except Exception as e:  # a slice is still usable without its pictures
         result["preview_error"] = str(e)
-        return [json.dumps(result)]
+    return [*images, json.dumps(result)]
+
+
+def _machine_bed(machine: str) -> dict:
+    area = orca.profile_value("machine", machine, "printable_area")
+    if not area:
+        raise ValueError(f"no printable_area in machine profile {machine!r}")
+    return layout.bed(area, orca.profile_value("machine", machine, "bed_exclude_area"))
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def plate_layout(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
+                 spacing: float = 3.0) -> dict:
+    """Bed size and every part's footprint, to plan a plate before slice(placements=...).
+
+    models: STL/OBJ/3MF paths (a 3MF counts one part per object, in file order; list
+    a file twice for two copies). Returns the bed (x/y range in mm, excluded areas),
+    each part's size [w, d, h] as loaded, its tightest_rotation (smallest bounding box)
+    and that size, and `packed`: a one-plate layout at `spacing` mm that slice(
+    placements=packed) would use, or `pack_error` when they don't all fit."""
+    parts = layout.read_parts([Path(m) for m in models])
+    bed = _machine_bed(machine)
+    out = {"bed": bed, "parts": layout.describe(parts),
+           "parts_area_mm2": None, "bed_area_mm2": bed["size"][0] * bed["size"][1]}
+    out["parts_area_mm2"] = round(sum(p["footprint_area_mm2"] for p in out["parts"]), 1)
+    try:
+        out["packed"] = layout.pack(parts, bed, spacing)
+    except layout.LayoutError as e:
+        out["pack_error"] = str(e)
+    return out
 
 
 def _render_preview(file: Path, view: str, layer: int | None = None, plate: int = 1,
                     highlight: list[str] | None = None, internal: bool = False):
     """Render to WORK/previews; returns (png path, render info with 1-based layer)."""
     tp = rgcode.load(file, plate)
+    if view == "plate":
+        out = (WORK / "previews" / f"{file.name.removesuffix('.gcode.3mf').removesuffix('.3mf')}"
+               f"-plate{plate}-{time.strftime('%Y%m%d-%H%M%S')}.png")
+        bed, objects, plates = _plate_meta(file, plate)
+        return out, rpreview.render_plate(tp, out, bed, objects, plate, plates)
     # unique per render, so an image already shown in a chat never changes underneath it
     name = file.name.removesuffix(".gcode.3mf").removesuffix(".3mf")
     out = (WORK / "previews" / f"{name}-{view}{'-' + str(layer) if layer else ''}"
@@ -214,6 +294,20 @@ def _render_preview(file: Path, view: str, layer: int | None = None, plate: int 
     if info.get("layer") is not None:
         info["layer"] += 1
     return out, info
+
+
+def _plate_meta(file: Path, plate: int):
+    """Bed, objects on the plate (name + bbox) and plate count, from a sliced 3MF."""
+    import zipfile
+    with zipfile.ZipFile(file) as z:
+        cfg = json.loads(z.read("Metadata/project_settings.config"))
+        names = z.namelist()
+        try:
+            objects = json.loads(z.read(f"Metadata/plate_{plate}.json")).get("bbox_objects", [])
+        except KeyError:
+            objects = []
+    plates = sum(1 for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode"))
+    return layout.bed(cfg["printable_area"], cfg.get("bed_exclude_area")), objects, plates
 
 
 @mcp.tool(annotations=READ)
@@ -239,8 +333,9 @@ def preview(file: str, view: str = "iso", layer: int | None = None,
             plate: int = 1) -> list:
     """Render the sliced toolpaths of a .gcode.3mf as an image, coloured by feature.
 
-    view: iso | top | front | layer. layer: 1-based layer number for view=layer (seams
-    are marked as white dots). highlight: feature names to show in colour on top of a grey
+    view: iso | top | front | layer | plate. layer: 1-based layer number for view=layer
+    (seams are marked as white dots). plate: the whole bed from above with each part
+    labelled where it sits (use it to check a layout or which parts landed on a plate). highlight: feature names to show in colour on top of a grey
     model, e.g. ["Bridge", "Overhang wall", "Support"]. internal: also draw infill and
     inner walls in 3D views. The image is also saved at the returned `image` path;
     show it to the user (e.g. a Markdown image) whenever you discuss the slice."""
