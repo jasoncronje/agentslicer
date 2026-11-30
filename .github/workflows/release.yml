@@ -38,7 +38,7 @@ jobs:
       - name: Wait until PyPI serves the release
         run: |
           v=${GITHUB_REF_NAME#v}
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if curl -fsS "https://pypi.org/simple/agentslicer/" | grep -q "agentslicer-$v-py3-none-any.whl"; then
               echo "on PyPI"; break
             fi
