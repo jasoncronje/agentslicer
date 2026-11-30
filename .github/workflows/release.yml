@@ -1,0 +1,23 @@
+name: release
+# Push a tag like v0.1.0 to build and publish to PyPI (trusted publishing:
+# configure this repo + workflow as a publisher for "agentslicer" on pypi.org).
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  pypi:
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Version matches tag
+        run: |
+          v=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          p=$(python3 -c "import json;print(json.load(open('.claude-plugin/plugin.json'))['version'])")
+          test "v$v" = "$GITHUB_REF_NAME" && test "$v" = "$p"
+      - run: uv build
+      - uses: pypa/gh-action-pypi-publish@release/v1

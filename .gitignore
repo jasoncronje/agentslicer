@@ -1,0 +1,10 @@
+probe-out/
+__pycache__/
+test/flat/
+test/*.gcode
+test/result.json
+test/slice.log
+.orca-profiles/
+.venv/
+.taste-skill/
+dist/

@@ -1,0 +1,100 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/social/readme-banner-dark.png">
+  <img alt="agentslicer" src="brand/social/readme-banner-light.png">
+</picture>
+
+# AgentSlicer
+
+Let an AI agent slice with OrcaSlicer, look at the result, and run a Bambu Lab printer over LAN (tested on a P2S), through MCP.
+
+AgentSlicer is built on top of your OrcaSlicer install, not beside it: it uses Orca's own profiles, the printers you connected in Orca, and Orca's CLI. There is nothing to configure.
+
+## Requirements
+
+- [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer/releases) (macOS, Linux or Windows). No display needed: slicing runs through Orca's CLI. Found in the usual install locations, or set `AGENTSLICER_ORCA` to its executable.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- For printer control: the printer connected in Orca's Device tab in LAN mode, with Developer Mode on.
+
+## Install
+
+**Claude Code** (MCP server + skill):
+
+```
+/plugin marketplace add jasoncronje/agentslicer
+/plugin install agentslicer@agentslicer
+```
+
+**Any MCP client:** run `uvx agentslicer` as a stdio server, e.g.
+
+```json
+{ "mcpServers": { "agentslicer": { "command": "uvx", "args": ["agentslicer"] } } }
+```
+
+The workflow and safety rules for agents live in [`skills/agentslicer/SKILL.md`](skills/agentslicer/SKILL.md) (`npx skills add jasoncronje/agentslicer` for other agents); the server also sends a short version as MCP instructions.
+
+**Without MCP:** `uvx --from agentslicer agentslicer-printer status|frame|light|upload|print|stop|clear-error`.
+
+## How it uses Orca
+
+- **Profiles:** read from the preset caches Orca ships and updates (`<vendor>.opc`), so slicing works offline and matches the app exactly.
+- **Printers:** read from Orca's config (`OrcaSlicer.conf` → `local_machines`): name, IP, serial and access code of every LAN printer you connected. With several printers, tools take `printer` (name or serial); the default is the one selected in Orca.
+- **Settings catalogue** (`find_settings`): setting labels, ranges and the tab layout exist only in Orca's source, so three source files are downloaded once per Orca version.
+- Everything derived is cached in `~/.cache/agentslicer/` and rebuilt automatically when Orca or its profiles update. `uvx --from agentslicer python -m agentslicer.slicer.sync` shows the status.
+
+## Docker
+
+```sh
+docker build -t agentslicer .
+docker run -i --rm --network host \
+  -v ~/.config/OrcaSlicer:/root/.config/OrcaSlicer:ro \
+  -v agentslicer-cache:/root/.cache/agentslicer \
+  agentslicer
+```
+
+Mount your OrcaSlicer config folder (above: Linux path; macOS `~/Library/Application Support/OrcaSlicer`, Windows `%APPDATA%\\OrcaSlicer`) so the container sees the printers you connected in Orca. The image bundles Orca's Linux build (extracted AppImage, x86_64 or arm64) and runs the MCP server over stdio. The bridge only makes outbound connections to the printer (MQTT, FTPS, RTSPS); `--network host` is the simplest setup on Linux. Printer control from inside Docker is not tested yet.
+
+## Development
+
+```sh
+uv run agentslicer              # the MCP server, from this checkout
+uv run python scripts/smoke.py  # printer-free end-to-end check
+claude plugin validate .
+```
+
+CI runs the smoke test on Linux without a display, in Docker and on Windows. Releases: bump the version in `pyproject.toml` and `.claude-plugin/plugin.json`, then push a `vX.Y.Z` tag (publishes to PyPI).
+
+## Tools
+
+| Tool | Does |
+|---|---|
+| `list_profiles` | Orca machine / process / filament profile names |
+| `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value) |
+| `slice` | Models → `.gcode.3mf`, with setting overrides; returns time, weight, filament use |
+| `sliced_info` | Estimates for an existing `.gcode.3mf` |
+| `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
+| `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked); `highlight` features |
+| `plan_ams_mapping` | Which AMS slot each filament prints from (Orca's own matching), with warnings |
+| `printer_status` | State, current step, temps, AMS trays, error code + text |
+| `camera_frame` | One chamber camera image |
+| `chamber_light` | Light on/off |
+| `start_print` | Upload + start with automatic AMS mapping; refuses unless `user_confirmed=true` |
+| `stop_print` / `clear_error` | Cancel a print / dismiss its error |
+| `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
+| `check_progress` | Camera frame next to a render of what should be printed by the current layer |
+
+## Notes (verified on P2S, Orca 2.5.3)
+
+- The Orca CLI resolves profile `inherits` itself when given system profile files from a vendor tree with its manifest (`profiles/BBL.json` in the cache). It leaves `printer_model_id` blank, so `slice` patches it (P2S = N7).
+- The printer moves uploaded files to `/cache` after a print; `start_print` uploads every time.
+- Print options `auto_bed_leveling`, `extrude_cali_flag`, `nozzle_offset_cali` take 0/1/2 = off/on/auto (Orca `PrintOption::getValueInt`). Wire format reference: `agentslicer/bridge/fixtures/orca-project_file-p2s.json`.
+- Nothing Orca-version-specific lives in the repo. `agentslicer/slicer/opc.py` reads Orca's preset caches (`PresetCacheFormat.cpp`'s format) and unpacks them into the JSON tree the CLI resolves `inherits` against; it is rebuilt whenever Orca's caches change. `agentslicer/slicer/catalog.py` parses the installed version's `PrintConfig.cpp`, `Tab.cpp` (and `PublishSettings.cpp` where present), downloaded over HTTPS. A release without a source tag (nightly) only loses `find_settings`. If a newer Orca yields 10% fewer settings than the last version, `find_settings` warns that the parser may need updating.
+- Setting overrides go to the CLI as `--key=value`; a bare `--enable-support 1` makes Orca read `1` as an input file.
+- Previews are drawn from the G-code's own `; FEATURE:` / `; CHANGE_LAYER` annotations (`agentslicer/render/`), no GPU needed.
+- Verified end to end on the P2S (2026-11-29): Orca slice → monitor → start_print → step, layer, frame and finish events → check_progress mid-print.
+- `check_progress` renders through a calibrated model of the P2S chamber camera (`agentslicer/render/cameras/p2s.json`): Kannala-Brandt fisheye, ~117° horizontal FOV, 0.37 px rms over 5 bed heights. Recalibrate: print test/camera_calib_plate.stl, run `uv run python -m agentslicer.render.capture_calib DIR` (moves the bed), then `uv run --extra calib python -m agentslicer.render.calibrate DIR`.
+- AMS mapping is a port of Orca's `DevMappingUtil::ams_filament_mapping`: material type must match, then the closest colour by Orca's colour distance (which feeds 0-255 values into a 0-1 formula; kept so picks match Orca's Print dialog), ties to the same filament id. Pass `filament_colors` to `slice` so the file's colours match the loaded spools; Orca's default is orange.
+- Step names come from Orca's `get_stage_string`; error texts from Bambu's HMS tables, fetched the way Orca's `HMSQuery` does (only the 3-character model prefix of the serial is sent).
+
+## License
+
+AGPL-3.0, as OrcaSlicer: parts of AgentSlicer are ports of Orca code (preset cache format, AMS mapping, settings definitions).

@@ -1,0 +1,35 @@
+{
+  "print": {
+    "ams_mapping": [
+      0
+    ],
+    "ams_mapping2": [
+      {
+        "ams_id": 0,
+        "slot_id": 0
+      }
+    ],
+    "auto_bed_leveling": 2,
+    "bed_leveling": false,
+    "bed_type": "hot_plate",
+    "cfg": "0",
+    "command": "project_file",
+    "extrude_cali_flag": 2,
+    "file": "Skadis_Pegboard_Tool_Y-Hook_-_Parametric!.gcode.3mf",
+    "flow_cali": false,
+    "layer_inspect": true,
+    "md5": "1F2FE59D68F694F533EDA4C0876FCC09",
+    "nozzle_offset_cali": 2,
+    "param": "Metadata/plate_1.gcode",
+    "profile_id": "0",
+    "project_id": "0",
+    "sequence_id": "20000",
+    "subtask_id": "0",
+    "subtask_name": "Skadis_Pegboard_Tool_Y-Hook_-_Parametric!",
+    "task_id": "0",
+    "timelapse": false,
+    "url": "ftp://Skadis_Pegboard_Tool_Y-Hook_-_Parametric!.gcode.3mf",
+    "use_ams": true,
+    "vibration_cali": false
+  }
+}

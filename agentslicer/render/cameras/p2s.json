@@ -1,0 +1,72 @@
+{
+ "x": -29.308234693994144,
+ "y": 39.834575395236484,
+ "z0": 17.743095639475563,
+ "yaw": -63.87621431814787,
+ "pitch": -24.616910705040493,
+ "roll": -0.3211135306393489,
+ "f": 1052.200068557632,
+ "cx": 933.1339489488967,
+ "cy": 546.7693606066825,
+ "k1": -0.07710526341759497,
+ "k2": 0.0008028433726062912,
+ "w": 1920,
+ "h": 1080,
+ "note": "Starting guess: pose from a pinhole fit of one photo, f from an assumed 110 deg HFOV (equidistant fisheye).",
+ "fit": {
+  "rounds": [
+   {
+    "round": "seed",
+    "points": 7,
+    "ring_score": 35.8,
+    "rms_px": 1.5
+   },
+   {
+    "round": 0,
+    "markers_per_frame": [
+     3,
+     6,
+     8,
+     7,
+     6
+    ],
+    "rms_px": 3.35
+   },
+   {
+    "round": 1,
+    "markers_per_frame": [
+     3,
+     5,
+     5,
+     6,
+     6
+    ],
+    "rms_px": 0.37
+   },
+   {
+    "round": 2,
+    "markers_per_frame": [
+     3,
+     6,
+     6,
+     6,
+     6
+    ],
+    "rms_px": 0.37
+   },
+   {
+    "round": 3,
+    "markers_per_frame": [
+     3,
+     6,
+     6,
+     6,
+     6
+    ],
+    "rms_px": 0.37
+   }
+  ],
+  "hfov_deg": 116.7,
+  "rms_px": 0.37
+ }
+}

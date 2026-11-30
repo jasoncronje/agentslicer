@@ -1,0 +1,297 @@
+"""Render sliced toolpaths to PNG so an agent can look at a print before it runs.
+
+Views:
+  iso    3D overview from the front-left, coloured by feature
+  top    looking down
+  front  looking from the front (-Y)
+  layer  one layer, top-down, with seams marked
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+from matplotlib.collections import LineCollection  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+
+from .gcode import Toolpath, load  # noqa: E402
+
+# Feature colours (chosen for contrast; risky features are warm and bright).
+COLORS = {
+    "Outer wall": "#e8833a",
+    "Inner wall": "#f2c46d",
+    "Overhang wall": "#d62728",
+    "Sparse infill": "#9b5fc0",
+    "Internal solid infill": "#c0458a",
+    "Solid infill": "#c0458a",
+    "Top surface": "#e0525f",
+    "Bottom surface": "#7a9a3a",
+    "Bridge": "#1f77ff",
+    "Internal Bridge": "#5aa0ff",
+    "Gap infill": "#ffffff",
+    "Support": "#2ca02c",
+    "Support interface": "#17becf",
+    "Support transition": "#98df8a",
+    "Skirt": "#8c8c8c",
+    "Brim": "#8c8c8c",
+    "Prime tower": "#7f7f7f",
+    "Ironing": "#bcbd22",
+}
+DEFAULT = "#b0b0b0"
+HIDDEN = {"Start", "Custom"}  # purge line, start/end G-code
+# Inside the part; hidden in 3D views unless internal=True so the shape reads clearly.
+INTERNAL = {"Inner wall", "Sparse infill", "Internal solid infill", "Internal Bridge", "Gap infill"}
+BG = "#1e1f22"
+
+
+def _color(name: str) -> str:
+    return COLORS.get(name, DEFAULT)
+
+
+def _select(tp: Toolpath, layers: tuple[int, int] | None, internal: bool = True):
+    keep = tp.extrude.copy()
+    hidden = [i for i, f in enumerate(tp.features) if f in HIDDEN or (not internal and f in INTERNAL)]
+    if hidden:
+        keep &= ~np.isin(tp.feature, hidden)
+    if layers is not None:
+        keep &= (tp.layer >= layers[0]) & (tp.layer <= layers[1])
+    return keep
+
+
+def _project(seg: np.ndarray, view: str):
+    """Orthographic projection -> (2D segments, depth). Larger depth = nearer."""
+    p0, p1 = seg[:, 0:3], seg[:, 3:6]
+    if view == "top":
+        m = np.array([[1, 0], [0, 1], [0, 0]], dtype=np.float32)
+        depth = (p0[:, 2] + p1[:, 2]) / 2
+    elif view == "front":
+        m = np.array([[1, 0], [0, 0], [0, 1]], dtype=np.float32)
+        depth = -(p0[:, 1] + p1[:, 1]) / 2
+    else:  # iso: rotate -45 deg about Z, tilt 35 deg
+        az, el = np.radians(-45), np.radians(35)
+        rz = np.array([[np.cos(az), -np.sin(az), 0], [np.sin(az), np.cos(az), 0], [0, 0, 1]])
+        rx = np.array([[1, 0, 0], [0, np.cos(el), -np.sin(el)], [0, np.sin(el), np.cos(el)]])
+        r = (rx @ rz).astype(np.float32)
+        q0, q1 = p0 @ r.T, p1 @ r.T
+        lines = np.stack([np.stack([q0[:, 0], q0[:, 2]], 1), np.stack([q1[:, 0], q1[:, 2]], 1)], 1)
+        return lines, -(q0[:, 1] + q1[:, 1]) / 2
+    a, b = p0 @ m, p1 @ m
+    return np.stack([a, b], 1), depth
+
+
+def render_camera(tp: Toolpath, out: Path, upto_layer: int | None = None,
+                  bed: tuple[float, float] = (256, 256), camera_name: str = "p2s",
+                  width: int = 1280) -> dict:
+    """What the chamber camera should see once `upto_layer` (0-based) is printed:
+    exterior toolpaths over the bed, projected through the calibrated fisheye
+    camera model (render/cameras/<camera_name>.json), same framing as camera_frame."""
+    from . import camera as cammod
+
+    cam = dict(cammod.load(camera_name))
+    k = width / cam["w"]
+    cam.update(f=cam["f"] * k, cx=cam["cx"] * k, cy=cam["cy"] * k)
+    w, h = width, int(round(cam["h"] * k))
+    n = len(tp.layer_z)
+    upto = n - 1 if upto_layer is None else max(0, min(upto_layer, n - 1))
+    nozzle_z = tp.layer_z[upto] if n else 0.0
+
+    def proj(pts):
+        uv, dist = cammod.project(pts, cam, nozzle_z)
+        uv[:, 1] = -uv[:, 1]  # image rows grow downwards; matplotlib y grows up
+        return uv, dist
+
+    fig = plt.figure(figsize=(w / 100, h / 100), dpi=100, facecolor=BG)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_facecolor(BG)
+    # bed: filled outline + 32 mm grid, subdivided so fisheye curves come out right
+    edge = np.concatenate([np.linspace(a, b, 60) for a, b in
+                           (((0, 0, 0), (bed[0], 0, 0)), ((bed[0], 0, 0), (bed[0], bed[1], 0)),
+                            ((bed[0], bed[1], 0), (0, bed[1], 0)), ((0, bed[1], 0), (0, 0, 0)))])
+    uv, _ = proj(edge)
+    ok = ~np.isnan(uv).any(1)
+    ax.fill(uv[ok, 0], uv[ok, 1], color="#2f6f73", zorder=0)
+    for g in np.arange(0, max(bed) + 1, 32):
+        for a, b in (((g, 0, 0), (g, bed[1], 0)), ((0, g, 0), (bed[0], g, 0))):
+            if g > bed[0] and a[0] == g or g > bed[1] and a[1] == g:
+                continue
+            uv, _ = proj(np.linspace(a, b, 40))
+            ax.plot(uv[:, 0], uv[:, 1], color="#4a9a9f", lw=0.6, zorder=1)
+    keep = _select(tp, (0, upto), internal=False)
+    idx = np.nonzero(keep)[0]
+    if idx.size:
+        seg = tp.seg[idx]
+        # split long moves so straight toolpaths bend with the lens
+        length = np.linalg.norm(seg[:, 3:6] - seg[:, 0:3], axis=1)
+        parts = np.clip(np.ceil(length / 8.0), 1, 30).astype(int)
+        rep = np.repeat(np.arange(len(seg)), parts)
+        t0 = np.concatenate([np.arange(p) / p for p in parts])
+        t1 = np.concatenate([(np.arange(p) + 1) / p for p in parts])
+        a3 = seg[rep, 0:3] + (seg[rep, 3:6] - seg[rep, 0:3]) * t0[:, None]
+        b3 = seg[rep, 0:3] + (seg[rep, 3:6] - seg[rep, 0:3]) * t1[:, None]
+        a, da = proj(a3)
+        b, db = proj(b3)
+        good = ~(np.isnan(a).any(1) | np.isnan(b).any(1))
+        order = np.argsort(-(da + db)[good])  # far first
+        lines = np.stack([a[good], b[good]], 1)[order]
+        feats = tp.feature[idx][rep][good][order]
+        cols = [_color(tp.features[f]) for f in feats]
+        ax.add_collection(LineCollection(lines, colors=cols, linewidths=1.4, zorder=2))
+    ax.set_xlim(0, w)
+    ax.set_ylim(-h, 0)
+    ax.axis("off")
+    fig.text(0.01, 0.985, f"Expected after layer {upto + 1} of {n}  (z={nozzle_z:.2f} mm)",
+             color="#ffffff", fontsize=12, va="top")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, facecolor=BG)
+    plt.close(fig)
+    return {"image": str(out), "view": "camera", "upto_layer": upto, "nozzle_z": nozzle_z}
+
+
+def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
+           highlight: list[str] | None = None, internal: bool = False, size: int = 1100,
+           upto_layer: int | None = None) -> dict:
+    """Draw toolpaths to `out` (PNG). layer is 0-based. highlight: features drawn in
+    colour on top, rest grey. internal: also draw infill/inner walls in 3D views.
+    upto_layer (0-based): 3D views show only layers up to this one, i.e. what should
+    be on the bed at that point of the print."""
+    if view == "layer":
+        if layer is None:
+            raise ValueError("view=layer needs a layer number")
+        layer = max(0, min(layer, len(tp.layer_z) - 1))
+        keep = _select(tp, (layer, layer))
+        proj_view = "top"
+    else:
+        rng = (0, upto_layer) if upto_layer is not None else None
+        keep = _select(tp, rng, internal=internal or bool(highlight))
+        proj_view = view
+    idx = np.nonzero(keep)[0]
+    if idx.size == 0:
+        raise ValueError("nothing to draw (no extrusion in selection)")
+    lines, depth = _project(tp.seg[idx], proj_view)
+    order = np.argsort(depth)  # far first, near last (painter's algorithm)
+    if highlight:  # highlighted features always on top
+        hl_ids = [i for i, f in enumerate(tp.features) if f in highlight]
+        is_hl = np.isin(tp.feature[idx[order]], hl_ids)
+        order = np.concatenate([order[~is_hl], order[is_hl]])
+    lines, idx = lines[order], idx[order]
+
+    feats = tp.feature[idx]
+    cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
+    colors = list(cols[feats])
+    if highlight:
+        hl = {i for i, f in enumerate(tp.features) if f in highlight}
+        colors = [c if f in hl else "#55575c" for c, f in zip(colors, feats)]
+    if view == "iso":  # light shading by height so layers read as a solid
+        z = tp.seg[idx, 2]
+        shade = 0.55 + 0.45 * (z - z.min()) / max(1e-6, float(np.ptp(z)))
+        colors = [_shade(c, s) for c, s in zip(colors, shade)]
+
+    fig = plt.figure(figsize=(size / 100, size / 100), dpi=100, facecolor=BG)
+    ax = fig.add_axes([0.02, 0.08, 0.96, 0.86])
+    ax.set_facecolor(BG)
+    width = 1.6 if view == "layer" else 0.9
+    ax.add_collection(LineCollection(lines, colors=colors, linewidths=width, capstyle="round"))
+
+    seams = []
+    if view == "layer":
+        seams = [(sx, sy) for l, sx, sy, _ in tp.seams if l == layer]
+        if seams:
+            s = np.array(seams)
+            ax.scatter(s[:, 0], s[:, 1], s=40, c="#ffffff", edgecolors="#000000", zorder=5,
+                       label="seam")
+    ax.autoscale()
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+    shown = sorted({tp.features[f] for f in set(feats.tolist())})
+    if highlight:
+        shown = [f for f in shown if f in highlight]
+    handles = [Line2D([], [], color=_color(f), lw=4, label=f) for f in shown]
+    if seams:
+        handles.append(Line2D([], [], marker="o", ls="", markerfacecolor="#ffffff",
+                              markeredgecolor="#000000", label="seam"))
+    fig.legend(handles=handles, loc="lower center", ncol=min(5, len(handles)), frameon=False,
+               labelcolor="#e6e6e6", fontsize=10)
+    if upto_layer is not None and view != "layer":
+        title_extra = f" up to layer {upto_layer + 1} of {len(tp.layer_z)}"
+    else:
+        title_extra = ""
+    title = {"iso": "Toolpaths (iso)", "top": "Toolpaths (top)", "front": "Toolpaths (front)",
+             "layer": f"Layer {layer + 1 if layer is not None else ''} of {len(tp.layer_z)}"
+                      + (f"  z={tp.layer_z[layer]:.2f} mm" if layer is not None else "")}[view]
+    fig.text(0.02, 0.965, title + title_extra, color="#e6e6e6", fontsize=13, va="top")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, facecolor=BG)
+    plt.close(fig)
+    return {"image": str(out), "view": view, "layer": layer, "features_shown": shown,
+            "seams_on_layer": len(seams) if view == "layer" else None}
+
+
+def _shade(hex_color: str, s: float) -> tuple[float, float, float]:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return (min(1, r * s), min(1, g * s), min(1, b * s))
+
+
+def analyze(tp: Toolpath) -> dict:
+    """Numbers an agent can reason about: what is printed where, and risky layers."""
+    keep = _select(tp, None)
+    seg = tp.seg[keep]
+    length = np.hypot(seg[:, 3] - seg[:, 0], seg[:, 4] - seg[:, 1])
+    feats = tp.feature[keep]
+    per = {}
+    for i, name in enumerate(tp.features):
+        m = feats == i
+        if m.any():
+            per[name] = {"path_m": round(float(length[m].sum()) / 1000, 2),
+                         "filament_mm": round(float(tp.e[keep][m].sum()), 1)}
+
+    def layers_with(names):
+        ids = [i for i, f in enumerate(tp.features) if f in names]
+        ls = sorted(set(tp.layer[keep][np.isin(feats, ids)].tolist()))
+        return _ranges(ls)
+
+    first = tp.layer[keep] == 0
+    fseg = seg[first]
+    bbox = None
+    if fseg.size:
+        xs = np.concatenate([fseg[:, 0], fseg[:, 3]])
+        ys = np.concatenate([fseg[:, 1], fseg[:, 4]])
+        bbox = [round(float(xs.min()), 1), round(float(ys.min()), 1),
+                round(float(xs.max()), 1), round(float(ys.max()), 1)]
+    return {
+        "layers": len(tp.layer_z),
+        "height_mm": round(max(tp.layer_z) if tp.layer_z else 0.0, 2),
+        "features": per,
+        "bridge_layers": layers_with({"Bridge"}),
+        "overhang_wall_layers": layers_with({"Overhang wall"}),
+        "support_layers": layers_with({"Support", "Support interface", "Support transition"}),
+        "first_layer_bbox_mm": bbox,
+        "seams": len(tp.seams),
+        "note": "Layers are 1-based ranges. Bridges and overhang walls print in mid-air; "
+                "check them with view=layer.",
+    }
+
+
+def _ranges(nums: list[int]) -> list[str]:
+    out, start, prev = [], None, None
+    for n in nums:
+        if start is None:
+            start = prev = n
+        elif n == prev + 1:
+            prev = n
+        else:
+            out.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
+            start = prev = n
+    if start is not None:
+        out.append(f"{start + 1}" if start == prev else f"{start + 1}-{prev + 1}")
+    return out
+
+
+def preview(path: Path, out: Path, **kw) -> dict:
+    return render(load(path), out, **kw)

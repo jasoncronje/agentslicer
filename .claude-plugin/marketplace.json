@@ -1,0 +1,14 @@
+{
+  "name": "agentslicer",
+  "owner": {
+    "name": "Jason Cronje"
+  },
+  "plugins": [
+    {
+      "name": "agentslicer",
+      "source": "./",
+      "description": "Slice with OrcaSlicer and run a Bambu Lab printer from Claude Code."
+    }
+  ],
+  "description": "AgentSlicer: OrcaSlicer slicing and Bambu Lab printer control for Claude Code."
+}

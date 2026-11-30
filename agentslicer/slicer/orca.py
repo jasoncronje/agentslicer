@@ -1,0 +1,179 @@
+"""Headless slicing through the OrcaSlicer CLI.
+
+Profiles come from Orca's own source tree for the installed Orca version
+(slicer.sync keeps them in the user cache, rebuilt on Orca updates). Passing system
+profile files from a vendor tree lets the CLI resolve `inherits` itself
+(PresetBundle::resolve_preset_config, manifest-backed path).
+
+Setting overrides are passed as CLI flags (--sparse-infill-density 40%).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+from . import sync
+
+VENDOR = "BBL"
+
+# Names accepted by --curr-bed-type, keyed by short alias.
+BED_TYPES = {
+    "supertack": "Supertack Plate", "cool": "Cool Plate",
+    "textured_cool": "Textured Cool Plate", "engineering": "Engineering Plate",
+    "smooth_pei": "High Temp Plate", "textured_pei": "Textured PEI Plate",
+}
+
+
+class SliceError(RuntimeError):
+    pass
+
+
+def _profiles() -> Path:
+    try:
+        return sync.profiles_dir()
+    except sync.SyncError as e:
+        raise SliceError(str(e)) from e
+
+
+def _manifest() -> dict:
+    return json.loads((_profiles() / f"{VENDOR}.json").read_text(encoding="utf-8"))
+
+
+def list_profiles(kind: str, contains: str = "") -> list[str]:
+    """kind: machine | process | filament. Only instantiable presets are listed."""
+    key = {"machine": "machine_list", "process": "process_list", "filament": "filament_list"}[kind]
+    out = []
+    for entry in _manifest()[key]:
+        name = entry["name"]
+        if name.startswith("fdm_") or name.endswith("@base") or "common" in name or " template " in name:
+            continue
+        if contains.lower() in name.lower():
+            out.append(name)
+    return out
+
+
+def _profile_path(kind: str, name: str) -> Path:
+    key = {"machine": "machine_list", "process": "process_list", "filament": "filament_list"}[kind]
+    for entry in _manifest()[key]:
+        if entry["name"] == name:
+            return _profiles() / VENDOR / entry["sub_path"]
+    raise SliceError(f"unknown {kind} profile: {name!r} (use list_profiles)")
+
+
+def profile_value(kind: str, name: str, key: str):
+    """A setting's value for a system profile, following its inherits chain."""
+    seen = set()
+    while name and name not in seen:
+        seen.add(name)
+        data = json.loads(_profile_path(kind, name).read_text(encoding="utf-8"))
+        if key in data:
+            return data[key]
+        name = data.get("inherits")
+    return None
+
+
+def _model_id(machine_profile: str) -> str:
+    """Vendor model id (P2S = N7) from the machine's printer_model."""
+    data = json.loads(_profile_path("machine", machine_profile).read_text(encoding="utf-8"))
+    model = data.get("printer_model")
+    for entry in _manifest()["machine_model_list"]:
+        if entry["name"] == model:
+            m = json.loads((_profiles() / VENDOR / entry["sub_path"]).read_text(encoding="utf-8"))
+            return m.get("model_id", "")
+    return ""
+
+
+def _flag(key: str, value) -> list[str]:
+    # --key=value works for every option type; a bare "--key value" would make
+    # boolean options swallow the value as an input file (Config.cpp read_cli).
+    if isinstance(value, bool):
+        value = "1" if value else "0"
+    return [f"--{key.replace('_', '-')}={value}"]
+
+
+def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
+                 filaments: list[str], bed_type: str = "supertack",
+                 overrides: dict | None = None, arrange: bool = True,
+                 orient: bool = False, timeout: int = 600) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(models[0]).stem + ".gcode.3mf"
+    out_3mf = out_dir / name
+    out_3mf.unlink(missing_ok=True)
+    try:
+        exe = sync.orca_binary()
+    except sync.SyncError as e:
+        raise SliceError(str(e)) from e
+    cmd = [str(exe), "--slice", "0",
+           "--curr-bed-type", BED_TYPES.get(bed_type, bed_type),
+           "--load-settings", f"{_profile_path('machine', machine)};{_profile_path('process', process)}",
+           "--load-filaments", ";".join(str(_profile_path("filament", f)) for f in filaments),
+           "--outputdir", str(out_dir), "--export-3mf", name]
+    if arrange:
+        cmd += ["--arrange", "1"]
+    if orient:
+        cmd += ["--orient", "1"]
+    for k, v in (overrides or {}).items():
+        cmd += _flag(k, v)
+    cmd += [str(Path(m).resolve()) for m in models]
+    # The CLI writes its temp 3MF relative to the cwd, so run inside out_dir.
+    r = subprocess.run(cmd, cwd=out_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    log = (r.stdout + r.stderr).strip()
+    if r.returncode != 0 or not out_3mf.exists():
+        errors = [l for l in log.splitlines() if re.search(r"error|fail|can not|invalid", l, re.I)]
+        raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors[-5:]) or log[-500:]))
+    _patch_model_id(out_3mf, _model_id(machine))
+    for junk in ("plate_1.gcode", "00000.log"):
+        (out_dir / junk).unlink(missing_ok=True)
+    return {"file": str(out_3mf), **slice_info(out_3mf)}
+
+
+def _patch_model_id(path: Path, model_id: str) -> None:
+    """The CLI leaves printer_model_id blank; the GUI writes it (P2S = N7)."""
+    if not model_id:
+        return
+    tmp = path.with_suffix(".tmp")
+    with zipfile.ZipFile(path) as zi, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
+        for item in zi.infolist():
+            data = zi.read(item.filename)
+            if item.filename == "Metadata/slice_info.config":
+                data = data.replace(b'key="printer_model_id" value=""',
+                                    f'key="printer_model_id" value="{model_id}"'.encode())
+            zo.writestr(item, data)
+    shutil.move(tmp, path)
+
+
+def slice_info(path: Path) -> dict:
+    """Estimates and key settings from a sliced 3MF."""
+    with zipfile.ZipFile(path) as z:
+        info = z.read("Metadata/slice_info.config").decode()
+        cfg = json.loads(z.read("Metadata/project_settings.config"))
+        names = z.namelist()
+
+    def meta(key):
+        m = re.search(rf'key="{key}" value="([^"]*)"', info)
+        return m.group(1) if m else None
+
+    filaments = [dict(re.findall(r'(\w+)="([^"]*)"', f))
+                 for f in re.findall(r"<filament ([^>]*)/>", info)]
+    secs = int(meta("prediction") or 0)
+    return {
+        "print_time_s": secs,
+        "print_time": f"{secs // 3600}h {secs % 3600 // 60}m",
+        "weight_g": float(meta("weight") or 0),
+        "plates": sum(1 for n in names if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)),
+        "filaments": [{"slot": int(f["id"]), "type": f.get("type"), "color": f.get("color"),
+                       "used_g": float(f.get("used_g", 0)), "used_m": float(f.get("used_m", 0))}
+                      for f in filaments],
+        "bed_type": cfg.get("curr_bed_type"),
+        "printer": cfg.get("printer_settings_id"),
+        "process": cfg.get("print_settings_id"),
+        "layer_height": cfg.get("layer_height"),
+        "infill": (cfg.get("sparse_infill_density") or [None])[0]
+                  if isinstance(cfg.get("sparse_infill_density"), list) else cfg.get("sparse_infill_density"),
+        "supports": cfg.get("enable_support"),
+    }

@@ -1,0 +1,57 @@
+name: ci
+on: [push, pull_request, workflow_dispatch]
+
+env:
+  ORCA_VERSION: 2.5.3
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install OrcaSlicer (extracted AppImage)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-0t64 libwebkit2gtk-4.1-0 \
+            libgl1 libegl1 libglu1-mesa libosmesa6 libgstreamer1.0-0 \
+            libgstreamer-plugins-base1.0-0 libsecret-1-0 libsoup-3.0-0 libsm6 libice6 libmspack0t64
+          curl -fsSL -o orca.AppImage "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v${ORCA_VERSION}/OrcaSlicer_Linux_AppImage_Ubuntu2404_V${ORCA_VERSION}.AppImage"
+          chmod +x orca.AppImage && ./orca.AppImage --appimage-extract >/dev/null
+          sudo mv squashfs-root /opt/orca-slicer
+          echo "AGENTSLICER_ORCA=/opt/orca-slicer/AppRun" >> "$GITHUB_ENV"
+      - name: Missing shared libraries
+        run: ldd /opt/orca-slicer/bin/orca-slicer | grep "not found" || echo none
+      - name: Smoke test (no display)
+        run: env -u DISPLAY uv run python scripts/smoke.py
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t agentslicer .
+      - run: docker run --rm agentslicer sh -c 'ldd /opt/orca-slicer/bin/orca-slicer | grep "not found"; /opt/orca-slicer/AppRun --help 2>&1 | head -5; echo "exit $?"' || true
+      - run: docker run --rm agentslicer uv run --frozen python scripts/smoke.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install OrcaSlicer (portable)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v$env:ORCA_VERSION/OrcaSlicer_Windows_V$($env:ORCA_VERSION)_x64_portable.zip"
+          Invoke-WebRequest $url -OutFile orca.zip
+          Expand-Archive orca.zip -DestinationPath C:\orca
+          $exe = Get-ChildItem C:\orca -Recurse -Filter orca-slicer.exe | Select-Object -First 1
+          "AGENTSLICER_ORCA=$($exe.FullName)" | Out-File -Append $env:GITHUB_ENV
+      - name: Orca CLI output
+        shell: pwsh
+        run: |
+          Get-ChildItem C:\orca | Select-Object -First 20 Name
+          $p = Start-Process -FilePath $env:AGENTSLICER_ORCA -ArgumentList "--help" -NoNewWindow -Wait -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          "exit: $($p.ExitCode)"; Get-Content out.txt -TotalCount 5; Get-Content err.txt -TotalCount 5
+          (Get-Item $env:AGENTSLICER_ORCA).VersionInfo | Format-List ProductVersion, FileVersion
+      - name: Smoke test
+        run: uv run python scripts/smoke.py

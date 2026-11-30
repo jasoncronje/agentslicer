@@ -1,0 +1,390 @@
+"""AgentSlicer MCP server: slice with OrcaSlicer and drive a Bambu printer on LAN.
+
+Printers come from OrcaSlicer: any printer connected in Orca's Device tab (LAN
+mode) is available, with no setup here (bridge/orca_printers.py).
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from agentslicer.bridge import ams as amsmap
+from agentslicer.bridge import orca_printers
+from agentslicer.bridge.bambu import Printer, summarize
+from agentslicer.bridge.monitor import Monitor
+from agentslicer.render import gcode as rgcode
+from agentslicer.render import preview as rpreview
+from agentslicer.slicer import orca
+from agentslicer.slicer import settings as slicer_settings
+
+WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expanduser()
+HMS_HOST = "e.bambulab.com"  # AppConfig::get_hms_host (product environment)
+HMS_MAX_AGE = 7 * 86400
+
+mcp = MCPServer(
+    name="agentslicer",
+    instructions=(
+        "Slice 3D models with OrcaSlicer and control a Bambu Lab printer on the local network. "
+        "Typical flow: list_profiles -> slice -> analyze_print + preview (look for bridges, "
+        "overhangs, missing supports) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
+        "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
+        "or moves the printer, without the user's explicit OK in this conversation. "
+        "Error codes in status are explained in the 'error_text' field."
+    ),
+)
+
+READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+ACT = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+DANGER = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+
+
+def _readable(fn):
+    """Turn expected failures into tool errors the agent can read."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except (orca.SliceError, orca_printers.PrinterNotFound, RuntimeError, TimeoutError, OSError, KeyError, ValueError) as e:
+            raise ToolError(f"{type(e).__name__}: {e}") from e
+    return wrapper
+
+
+def _printer(name: str | None = None) -> Printer:
+    """A printer connected in OrcaSlicer, by name or serial; default: Orca's selected one."""
+    return Printer(*orca_printers.connection(name))
+
+
+def _error_text(code: str | None, serial: str) -> str | None:
+    """Look up an error code in Bambu's HMS tables for this printer family."""
+    if not code:
+        return None
+    data = _hms_errors(serial[:3])
+    if data is None:
+        return None
+    return next((e["intro"] for e in data if e.get("ecode") == code), None)
+
+
+def _hms_errors(model: str) -> list | None:
+    """Printer error texts, as Orca's HMSQuery fetches them (query.php?lang=en&d=<model>),
+    cached for a week. Only the 3-character model prefix of the serial is sent."""
+    import urllib.request
+    path = WORK / "hms" / f"hms_en_{model}.json"
+    fresh = path.exists() and time.time() - path.stat().st_mtime < HMS_MAX_AGE
+    if not fresh:
+        try:
+            url = f"https://{HMS_HOST}/query.php?lang=en&d={model}"
+            req = urllib.request.Request(url, headers={"User-Agent": "agentslicer"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                j = json.loads(r.read())
+            if j.get("result") == 0 and "data" in j:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"data": j["data"]}), encoding="utf-8")
+        except (OSError, ValueError):
+            pass  # offline: use the stale copy if there is one
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))["data"]["device_error"]["en"]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def _status(pr: Printer) -> dict:
+    s = summarize(pr.report())
+    s["error_text"] = _error_text(s.get("print_error"), pr.serial)
+    return s
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def list_profiles(kind: str, contains: str = "P2S") -> list[str]:
+    """List OrcaSlicer system profiles. kind: machine | process | filament.
+    `contains` filters by substring, e.g. "@BBL P2S" for P2S process/filament profiles
+    (names without a nozzle suffix are for the 0.4 mm nozzle)."""
+    return orca.list_profiles(kind, contains)
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def find_settings(search: str | None = None, page: str | None = None, kind: str | None = None,
+                  keys: list[str] | None = None, machine: str = "Bambu Lab P2S 0.4 nozzle",
+                  process: str = "0.20mm Standard @BBL P2S",
+                  filament: str = "Bambu PLA Basic @BBL P2S") -> dict:
+    """Every OrcaSlicer setting (600+), from Orca's own source, for slice(overrides=...).
+
+    No arguments: the settings tabs and pages, as in Orca's UI (kind = process |
+    filament | machine), with counts and groups. page (+ kind): every setting on that
+    page, one line each. search: matches names, groups and Orca's descriptions, so a
+    goal or problem works ("stringing", "warping", "stronger parts", "seam").
+    keys: full detail (type, unit, min/max, allowed values, Orca default, description)
+    plus the value in the given machine/process/filament profiles."""
+    if keys:
+        return slicer_settings.describe(keys, machine, process, filament)
+    if search:
+        return {"results": slicer_settings.search(search, kind)}
+    if page:
+        if not kind:
+            kinds = {s["kind"] for s in slicer_settings._settings().values()
+                     if s["page"].lower() == page.lower()}
+            if len(kinds) != 1:
+                raise ValueError(f"page {page!r} exists for {sorted(kinds) or 'no kind'}: pass kind")
+            kind = kinds.pop()
+        return {"kind": kind, "page": page, "settings": slicer_settings.browse(kind, page)}
+    return slicer_settings.overview()
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
+          process: str = "0.20mm Standard @BBL P2S",
+          filaments: list[str] | None = None, bed_type: str = "supertack",
+          overrides: dict[str, str] | None = None, auto_orient: bool = False,
+          filament_colors: list[str] | None = None) -> dict:
+    """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
+
+    models: absolute paths. filaments: one profile per filament slot, default
+    ["Bambu PLA Basic @BBL P2S"]. bed_type: supertack | cool | textured_cool |
+    engineering | smooth_pei | textured_pei. overrides: Orca setting keys to values,
+    e.g. {"sparse_infill_density": "25%", "wall_loops": "3", "enable_support": "1"};
+    find_settings lists every key with its allowed values. An unknown key fails the slice.
+    filament_colors: one "#RRGGBB" per filament, e.g. the loaded AMS colours from
+    printer_status; AMS matching uses them (Orca's default is orange #F2754E).
+    Returns the output file plus print time, weight and filament use."""
+    out = WORK / "sliced"
+    if filament_colors:
+        overrides = dict(overrides or {}, filament_colour=";".join(filament_colors))
+    return orca.slice_models([Path(m) for m in models], out, machine, process,
+                             filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
+                             overrides, orient=auto_orient)
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def sliced_info(file: str) -> dict:
+    """Estimates and key settings of an already sliced .gcode.3mf."""
+    return orca.slice_info(Path(file))
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def analyze_print(file: str, plate: int = 1) -> dict:
+    """Toolpath analysis of a sliced .gcode.3mf: layer count, path length and filament
+    per feature, which layers have bridges / overhang walls / supports (1-based), first
+    layer footprint and seam count. Use it to pick layers worth a preview."""
+    return rpreview.analyze(rgcode.load(Path(file), plate))
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def preview(file: str, view: str = "iso", layer: int | None = None,
+            highlight: list[str] | None = None, internal: bool = False,
+            plate: int = 1) -> list:
+    """Render the sliced toolpaths of a .gcode.3mf as an image, coloured by feature.
+
+    view: iso | top | front | layer. layer: 1-based layer number for view=layer (seams
+    are marked as white dots). highlight: feature names to show in colour on top of a grey
+    model, e.g. ["Bridge", "Overhang wall", "Support"]. internal: also draw infill and
+    inner walls in 3D views."""
+    tp = rgcode.load(Path(file), plate)
+    out = WORK / "previews" / f"{Path(file).stem}-{view}{'-' + str(layer) if layer else ''}.png"
+    info = rpreview.render(tp, out, view=view, layer=(layer - 1) if layer else None,
+                           highlight=highlight, internal=internal)
+    if info["layer"] is not None:
+        info["layer"] += 1
+    return [Image(path=out), json.dumps(info)]
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def plan_ams_mapping(file: str, plate: int = 1, printer: str | None = None) -> dict:
+    """Which AMS slot (or external spool) each filament in a sliced .gcode.3mf would print
+    from, chosen exactly like Orca's Print dialog: same material type required, then
+    closest colour, ties to the same filament. Includes warnings (nothing loaded for a
+    material, colour far off, spool nearly empty). start_print uses this automatically
+    when ams_slots is omitted."""
+    return amsmap.plan(Path(file), _printer(printer).report(), plate)
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def list_printers() -> dict:
+    """Printers connected in OrcaSlicer (Device tab, LAN mode). Every printer tool takes
+    `printer` (name or serial); without it, the one selected in Orca is used."""
+    return {"printers": orca_printers.printers()}
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def printer_status(printer: str | None = None) -> dict:
+    """Printer state, current step, progress, temperatures, AMS trays and errors."""
+    return _status(_printer(printer))
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def camera_frame(width: int = 1280, printer: str | None = None) -> Image:
+    """One frame from the printer's chamber camera. Turn the chamber light on first
+    if the frame is dark. Use it to check the bed is empty before printing."""
+    pr = _printer(printer)
+    fd, tmp = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    try:
+        pr.frame(Path(tmp), width=width)
+        return Image(data=Path(tmp).read_bytes(), format="jpeg")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def chamber_light(on: bool, printer: str | None = None) -> dict:
+    """Turn the chamber light on or off."""
+    return _printer(printer).light(on)
+
+
+@mcp.tool(annotations=DANGER)
+@_readable
+def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: bool = False,
+                bed_leveling: str = "auto", flow_calibration: str = "auto",
+                nozzle_offset_calibration: str = "auto", first_layer_inspection: bool = True,
+                plate: int = 1, external_spool: bool = False, printer: str | None = None) -> dict:
+    """Upload a sliced .gcode.3mf and start printing it. The printer heats and moves.
+
+    Only call after checking camera_frame shows an empty bed AND the user has said yes
+    in this conversation; set user_confirmed=true to record that.
+    AMS slots are chosen automatically (see plan_ams_mapping); refuses if a filament has
+    no matching spool. ams_slots overrides: tray index per filament preset in the file,
+    0-based (AMS 1 slot 1 = 0, -1 = unused). external_spool=true prints from the
+    external spool. Calibrations: off | on | auto (auto = as Orca)."""
+    if not user_confirmed:
+        return {"error": "not started: get the user's explicit OK, then pass user_confirmed=true"}
+    pr = _printer(printer)
+    mapping2 = None
+    plan = None
+    if external_spool:
+        use_ams, mapping = False, []
+    elif ams_slots is not None:
+        use_ams, mapping = True, ams_slots
+    else:
+        plan = amsmap.plan(Path(file), pr.report(), plate)
+        if not plan["ok"]:
+            raise RuntimeError("no AMS match: " + "; ".join(plan["warnings"]))
+        use_ams, mapping, mapping2 = plan["use_ams"], plan["ams_mapping"], plan["ams_mapping2"]
+    pr.print_file(Path(file), plate=plate, use_ams=use_ams, ams_mapping=mapping,
+                  ams_mapping2=mapping2, leveling=bed_leveling, flow=flow_calibration,
+                  nozzle_offset=nozzle_offset_calibration, layer_inspect=first_layer_inspection)
+    status = _status(pr)
+    if plan:
+        status["ams_plan"] = {"mapping": plan["mapping"], "warnings": plan["warnings"]}
+    return status
+
+
+@mcp.tool(annotations=DANGER)
+@_readable
+def stop_print(printer: str | None = None) -> dict:
+    """Stop (cancel) the current print. It cannot be resumed."""
+    pr = _printer(printer)
+    pr.stop()
+    return _status(pr)
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def clear_error(printer: str | None = None) -> dict:
+    """Dismiss the printer's pending print error (same as Orca's error dialog OK).
+    A cancelled task leaves error 0300400C; that one does not block new prints."""
+    pr = _printer(printer)
+    pr.clear_error()
+    return _status(pr)
+
+
+_monitor: Monitor | None = None
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def start_monitoring(frame_every_layers: int = 10, frame_every_minutes: int = 5, printer: str | None = None) -> dict:
+    """Start watching the printer in the background (one live connection). Logs state and
+    step changes, errors, every 10th layer, and saves camera frames every N layers / minutes
+    and when a print pauses, fails or finishes. Read it with monitor_events."""
+    global _monitor
+    if _monitor and _monitor.client:
+        return {"already_running": True, "last_seq": _monitor.seq}
+    _monitor = Monitor(_printer(printer), WORK / "monitor" / time.strftime("%Y%m%d-%H%M%S"),
+                       frame_every_layers, frame_every_minutes * 60)
+    _monitor.start()
+    return {"started": True, "log_dir": str(_monitor.dir)}
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def monitor_events(since_seq: int = 0) -> dict:
+    """Events since a sequence number, plus the live status. Poll with the returned
+    last_seq. Event kinds: state, step, layer, error, hms, frame, frame_failed,
+    disconnected. Look at 'frame' events' images to check the print visually."""
+    if not _monitor:
+        raise RuntimeError("monitoring is not running; call start_monitoring")
+    events = _monitor.since(since_seq)
+    status = _monitor.snapshot()
+    if status:
+        status["error_text"] = _error_text(status.get("print_error"), _monitor.pr.serial)
+    return {"connected": _monitor.connected, "status": status, "events": events,
+            "last_seq": events[-1]["seq"] if events else since_seq}
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def stop_monitoring() -> dict:
+    """Stop the background monitor."""
+    global _monitor
+    if not _monitor:
+        return {"running": False}
+    _monitor.stop()
+    d, _monitor = str(_monitor.dir), None
+    return {"stopped": True, "log_dir": d}
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def check_progress(file: str, plate: int = 1, printer: str | None = None) -> list:
+    """Compare reality with the plan: a fresh camera frame next to a render of what the
+    sliced file should look like at the printer's current layer, from the same camera
+    viewpoint (calibrated P2S fisheye model). Use it to spot spaghetti, detached or
+    shifted parts, or missing sections."""
+    pr = _printer(printer)
+    status = _status(pr)
+    layer = (status.get("layer") or [0, 0])[0] or 0
+    tp = rgcode.load(Path(file), plate)
+    upto = max(0, min(layer, len(tp.layer_z)) - 1)
+    expected = WORK / "previews" / f"{Path(file).stem}-camera-{upto + 1}.png"
+    rpreview.render_camera(tp, expected, upto_layer=upto, width=1280)
+    fd, tmp = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    try:
+        pr.frame(Path(tmp), width=1280)
+        frame = Image(data=Path(tmp).read_bytes(), format="jpeg")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    info = {"printer_layer": layer, "expected_upto_layer": upto + 1,
+            "state": status.get("state"), "step": status.get("step"),
+            "progress_pct": status.get("progress_pct"), "file_layers": len(tp.layer_z),
+            "note": "First image: camera. Second: expected print so far, rendered through the "
+                    "calibrated camera model (same viewpoint and lens), so parts should line up."}
+    return [frame, Image(path=expected), json.dumps(info)]
+
+
+def main() -> None:
+    from agentslicer.slicer import sync
+    sync.warm()  # build profiles + settings catalogue for a new Orca version in the background
+    mcp.run("stdio")
+
+
+if __name__ == "__main__":
+    main()

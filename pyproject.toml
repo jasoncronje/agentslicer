@@ -1,0 +1,39 @@
+[project]
+name = "agentslicer"
+version = "0.1.0"
+description = "Let AI agents slice with OrcaSlicer, see the result, and run a Bambu Lab printer over LAN, via MCP"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+authors = [{ name = "Jason Cronje" }]
+keywords = ["orcaslicer", "bambu-lab", "3d-printing", "mcp", "slicer", "agent"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Topic :: Printing",
+]
+dependencies = ["mcp==2.3.0", "paho-mqtt>=2.1", "numpy>=2.0", "matplotlib>=3.9", "av>=14"]
+
+[project.optional-dependencies]
+calib = ["opencv-python-headless>=4.10"]
+
+[project.urls]
+Repository = "https://github.com/jasoncronje/agentslicer"
+
+[project.scripts]
+agentslicer = "agentslicer.server:main"
+agentslicer-printer = "agentslicer.bridge.bambu:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agentslicer"]
+exclude = ["agentslicer/render/cameras/p2s_calib"]
+
+[tool.hatch.build.targets.sdist]
+include = ["agentslicer", "README.md", "LICENSE", "pyproject.toml"]
+exclude = ["agentslicer/render/cameras/p2s_calib"]

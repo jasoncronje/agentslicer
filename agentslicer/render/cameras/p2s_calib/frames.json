@@ -1,0 +1,22 @@
+[
+ {
+  "image": "calib-z5.jpg",
+  "nozzle_z": 5
+ },
+ {
+  "image": "calib-z30.jpg",
+  "nozzle_z": 30
+ },
+ {
+  "image": "calib-z60.jpg",
+  "nozzle_z": 60
+ },
+ {
+  "image": "calib-z100.jpg",
+  "nozzle_z": 100
+ },
+ {
+  "image": "calib-z150.jpg",
+  "nozzle_z": 150
+ }
+]
