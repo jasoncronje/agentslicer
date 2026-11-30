@@ -1,6 +1,6 @@
 {
   "name": "agentslicer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Slice with OrcaSlicer, see the result, and run a Bambu Lab printer over LAN. Built on top of your OrcaSlicer install: its profiles and connected printers.",
   "author": { "name": "Jason Cronje" },
   "homepage": "https://github.com/jasoncronje/agentslicer",
@@ -10,7 +10,7 @@
   "mcpServers": {
     "agentslicer": {
       "command": "uvx",
-      "args": ["agentslicer@0.1.0"]
+      "args": ["agentslicer@0.1.1"]
     }
   }
 }

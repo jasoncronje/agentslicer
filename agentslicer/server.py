@@ -34,7 +34,7 @@ mcp = MCPServer(
     name="agentslicer",
     instructions=(
         "Slice 3D models with OrcaSlicer and control a Bambu Lab printer on the local network. "
-        "Typical flow: list_profiles -> slice -> analyze_print + preview (look for bridges, "
+        "Typical flow: list_profiles -> slice (returns a preview image: always show it to the user) -> analyze_print + preview (look for bridges, "
         "overhangs, missing supports) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
@@ -146,7 +146,7 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
           process: str = "0.20mm Standard @BBL P2S",
           filaments: list[str] | None = None, bed_type: str = "supertack",
           overrides: dict[str, str] | None = None, auto_orient: bool = False,
-          filament_colors: list[str] | None = None) -> dict:
+          filament_colors: list[str] | None = None) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. filaments: one profile per filament slot, default
@@ -156,13 +156,38 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     find_settings lists every key with its allowed values. An unknown key fails the slice.
     filament_colors: one "#RRGGBB" per filament, e.g. the loaded AMS colours from
     printer_status; AMS matching uses them (Orca's default is orange #F2754E).
-    Returns the output file plus print time, weight and filament use."""
+    Returns the output file plus print time, weight and filament use, and an iso
+    preview image of the toolpaths (also saved at preview_image). Always show that
+    image to the user, e.g. as a Markdown image with its absolute path."""
     out = WORK / "sliced"
     if filament_colors:
         overrides = dict(overrides or {}, filament_colour=";".join(filament_colors))
-    return orca.slice_models([Path(m) for m in models], out, machine, process,
-                             filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
-                             overrides, orient=auto_orient)
+    result = orca.slice_models([Path(m) for m in models], out, machine, process,
+                               filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
+                               overrides, orient=auto_orient)
+    try:
+        img, _ = _render_preview(Path(result["file"]), "iso")
+        result["preview_image"] = str(img)
+        result["show_user"] = f"Show the preview to the user: ![preview]({img})"
+        return [Image(path=img), json.dumps(result)]
+    except Exception as e:  # a slice is still usable without its picture
+        result["preview_error"] = str(e)
+        return [json.dumps(result)]
+
+
+def _render_preview(file: Path, view: str, layer: int | None = None, plate: int = 1,
+                    highlight: list[str] | None = None, internal: bool = False):
+    """Render to WORK/previews; returns (png path, render info with 1-based layer)."""
+    tp = rgcode.load(file, plate)
+    # unique per render, so an image already shown in a chat never changes underneath it
+    name = file.name.removesuffix(".gcode.3mf").removesuffix(".3mf")
+    out = (WORK / "previews" / f"{name}-{view}{'-' + str(layer) if layer else ''}"
+           f"-{time.strftime('%Y%m%d-%H%M%S')}.png")
+    info = rpreview.render(tp, out, view=view, layer=(layer - 1) if layer else None,
+                           highlight=highlight, internal=internal)
+    if info.get("layer") is not None:
+        info["layer"] += 1
+    return out, info
 
 
 @mcp.tool(annotations=READ)
@@ -191,13 +216,11 @@ def preview(file: str, view: str = "iso", layer: int | None = None,
     view: iso | top | front | layer. layer: 1-based layer number for view=layer (seams
     are marked as white dots). highlight: feature names to show in colour on top of a grey
     model, e.g. ["Bridge", "Overhang wall", "Support"]. internal: also draw infill and
-    inner walls in 3D views."""
-    tp = rgcode.load(Path(file), plate)
-    out = WORK / "previews" / f"{Path(file).stem}-{view}{'-' + str(layer) if layer else ''}.png"
-    info = rpreview.render(tp, out, view=view, layer=(layer - 1) if layer else None,
-                           highlight=highlight, internal=internal)
-    if info["layer"] is not None:
-        info["layer"] += 1
+    inner walls in 3D views. The image is also saved at the returned `image` path;
+    show it to the user (e.g. a Markdown image) whenever you discuss the slice."""
+    out, info = _render_preview(Path(file), view, layer, plate, highlight, internal)
+    info["image"] = str(out)
+    info["show_user"] = f"Show it to the user: ![preview]({out})"
     return [Image(path=out), json.dumps(info)]
 
 

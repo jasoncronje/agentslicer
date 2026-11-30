@@ -31,10 +31,14 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    colours as `filament_colors`, so AMS matching picks the right slots.
 3. `slice(models=[absolute paths], ..., overrides={...})`. Only use setting keys
    you got from `find_settings`; an unknown key fails the slice.
-4. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
+4. **Show the user the preview.** `slice` returns an iso preview image and its
+   path (`preview_image`). Always put it in your reply as a Markdown image with
+   that absolute path, e.g. `![preview](/abs/path.png)`, so the user sees what
+   will print before deciding. Do the same for any `preview` you discuss.
+5. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
    layer) and `preview` (iso, top, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
-5. `plan_ams_mapping` to show which spool each filament will use; resolve any
+6. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%) with the user.
 
 ## Finding settings
