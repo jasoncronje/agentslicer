@@ -77,6 +77,76 @@ def profile_value(kind: str, name: str, key: str):
     return None
 
 
+# Settings that carry a maker's intent when their base profile can't be resolved here.
+INTENT_KEYS = ("enable_support", "support_type", "support_style", "support_threshold_angle",
+               "support_on_build_plate_only", "support_top_z_distance", "support_object_xy_distance",
+               "sparse_infill_density", "sparse_infill_pattern", "wall_loops", "top_shell_layers",
+               "bottom_shell_layers", "brim_type", "brim_width", "layer_height", "raft_layers",
+               "seam_position", "ironing_type")
+NOT_CARRIED = {"compatible_printers", "compatible_printers_condition", "inherits",
+               "print_settings_id", "print_compatible_printers"}
+
+
+def _norm(v):
+    if isinstance(v, list):
+        v = v[0] if len(v) == 1 else ",".join(map(str, v))
+    return str(v).strip() if v is not None else None
+
+
+# What a maker sets on purpose for a model: supports, strength, layer height, seam,
+# ironing, brim and raft. Speeds, accelerations and flush/G-code settings are machine
+# and slicer-version tuning, which the target profile should keep.
+INTENT_PAGES = {"Strength", "Support"}
+INTENT_GROUPS = {"Layer height", "Seam", "Ironing", "Brim", "Skirt", "Raft"}
+
+
+def _is_intent(key: str, catalog: dict) -> bool:
+    if re.search(r"speed|acceleration|jerk|flush|gcode", key):
+        return False
+    s = catalog.get(key)
+    if not s:
+        return key in INTENT_KEYS
+    return s["kind"] == "process" and (s["page"] in INTENT_PAGES or s["group"] in INTENT_GROUPS)
+
+
+def project_process_settings(path: Path) -> dict:
+    """The print (process) settings a project .3mf changed from its own base profile,
+    e.g. a MakerWorld maker turning supports on. Compared against the profile the
+    project names (print_settings_id), so only the maker's deliberate changes carry
+    over to another printer's profile, not that printer's tuning."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            cfg = json.loads(z.read("Metadata/project_settings.config"))
+    except (KeyError, OSError, ValueError, zipfile.BadZipFile):
+        return {}
+    try:
+        from .settings import _settings
+        catalog = _settings()
+    except Exception:
+        catalog = {}
+    base = cfg.get("print_settings_id") or ""
+    try:
+        _profile_path("process", base)
+        have_base = True
+    except SliceError:
+        have_base = False
+    out = {}
+    for key, value in cfg.items():
+        if key in NOT_CARRIED:
+            continue
+        if not _is_intent(key, catalog):
+            continue
+        v = _norm(value)
+        if have_base:
+            ref = profile_value("process", base, key)
+            if ref is None:  # not set in the profile chain: Orca's default applies
+                ref = catalog.get(key, {}).get("default")
+            if _norm(ref) == v:
+                continue
+        out[key] = v
+    return out
+
+
 def _model_id(machine_profile: str) -> str:
     """Vendor model id (P2S = N7) from the machine's printer_model."""
     data = json.loads(_profile_path("machine", machine_profile).read_text(encoding="utf-8"))

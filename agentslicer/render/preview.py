@@ -274,7 +274,10 @@ def analyze(tp: Toolpath) -> dict:
         "first_layer_bbox_mm": bbox,
         "seams": len(tp.seams),
         "note": "Layers are 1-based ranges. Bridges and overhang walls print in mid-air; "
-                "check them with view=layer.",
+                "check them with view=layer. These counts come from the toolpaths and cannot "
+                "show that support is unnecessary: floating islands and steep overhangs need "
+                "no 'Overhang wall' feature to fail. Orca's own check is slice's "
+                "needs_support / orca_warnings.",
     }
 
 

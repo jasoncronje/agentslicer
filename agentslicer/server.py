@@ -146,7 +146,8 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
           process: str = "0.20mm Standard @BBL P2S",
           filaments: list[str] | None = None, bed_type: str = "supertack",
           overrides: dict[str, str] | None = None, auto_orient: bool = False,
-          filament_colors: list[str] | None = None) -> list:
+          filament_colors: list[str] | None = None,
+          keep_model_settings: bool = True) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. filaments: one profile per filament slot, default
@@ -154,6 +155,10 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     engineering | smooth_pei | textured_pei. overrides: Orca setting keys to values,
     e.g. {"sparse_infill_density": "25%", "wall_loops": "3", "enable_support": "1"};
     find_settings lists every key with its allowed values. An unknown key fails the slice.
+    keep_model_settings (default true): for a project .3mf (e.g. from MakerWorld),
+    keep the maker's deliberate print settings (supports, walls, infill, layer height,
+    seam, brim...) on top of the chosen profile; returned as kept_from_model. Your
+    overrides win. Set false only if the user wants plain profile defaults.
     filament_colors: one "#RRGGBB" per filament, e.g. the loaded AMS colours from
     printer_status; AMS matching uses them (Orca's default is orange #F2754E).
     orca_warnings carries Orca's own slicing warnings; needs_support=true means Orca's
@@ -162,11 +167,24 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     preview image of the toolpaths (also saved at preview_image). Always show that
     image to the user, e.g. as a Markdown image with its absolute path."""
     out = WORK / "sliced"
+    kept = {}
+    if keep_model_settings:
+        for m in models:
+            if str(m).lower().endswith(".3mf"):
+                kept.update(orca.project_process_settings(Path(m)))
+        kept = {k: v for k, v in kept.items() if k not in (overrides or {})}
+        if kept:
+            overrides = dict(kept, **(overrides or {}))
     if filament_colors:
         overrides = dict(overrides or {}, filament_colour=";".join(filament_colors))
     result = orca.slice_models([Path(m) for m in models], out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
                                overrides, orient=auto_orient)
+    if kept:
+        result["kept_from_model"] = kept
+        result["kept_note"] = ("The model's own print settings (as its maker saved them, e.g. "
+                               "supports) were applied on top of the chosen profile. Tell the "
+                               "user which ones matter.")
     if any("support generation" in w for w in result.get("orca_warnings", [])):
         result["needs_support"] = True
         result["advice"] = ("Orca's support check says this model needs support, and support is "
@@ -314,6 +332,16 @@ def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: b
     status = _status(pr)
     if plan:
         status["ams_plan"] = {"mapping": plan["mapping"], "warnings": plan["warnings"]}
+    # Start the background watcher so frames and events are recorded from layer 1.
+    try:
+        status["monitoring"] = start_monitoring(printer=printer)
+    except Exception as e:
+        status["monitoring"] = {"error": str(e)}
+    status["watch"] = ("Nobody is looking at this print yet. Call check_progress after the first "
+                       "layer and then every few minutes (compare the camera to the expected "
+                       "render: spaghetti, webbing, a detached part or a missing section mean "
+                       "stop_print and tell the user). If you can't keep checking, say so plainly "
+                       "to the user: only the printer's own spaghetti detector is watching.")
     return status
 
 

@@ -30,12 +30,17 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 2. Before slicing, read `printer_status` (AMS trays) and pass the loaded spool
    colours as `filament_colors`, so AMS matching picks the right slots.
 3. `slice(models=[absolute paths], ..., overrides={...})`. Only use setting keys
-   you got from `find_settings`; an unknown key fails the slice.
+   you got from `find_settings`; an unknown key fails the slice. For a project
+   `.3mf` (MakerWorld downloads), the maker's own print settings (supports,
+   walls, infill, seam...) are kept by default and listed in `kept_from_model`:
+   tell the user, and don't drop them unless asked.
 4. **Show the user the preview.** `slice` returns an iso preview image and its
    path (`preview_image`). Always put it in your reply as a Markdown image with
    that absolute path, e.g. `![preview](/abs/path.png)`, so the user sees what
    will print before deciding. Do the same for any `preview` you discuss.
-5. **Supports.** If `slice` returns `needs_support: true` (Orca's own check found
+5. **Supports.** Never tell the user a part "doesn't need support" from
+   overhang counts in `analyze_print`; they can't show that. Orca's own check is
+   authoritative. If `slice` returns `needs_support: true` (Orca's own check found
    floating regions, a cantilever or large overhangs with support off), never
    just print it: tell the user, then re-slice with
    `overrides={"enable_support": "1"}` (or re-orient) and show the new preview.
@@ -64,9 +69,17 @@ support_top_z_distance, support_interface_spacing.
 
 - `start_print(file, user_confirmed=true)` re-uploads the file every time and
   maps AMS slots automatically (refuses if a filament has no matching spool).
-- `start_monitoring` then poll `monitor_events(since_seq)` at a pace that fits
-  the job (e.g. every few minutes, or after the first layer). Events include
-  layer changes, step changes, errors and camera frames.
+- `start_print` starts the background watcher itself. It does not look at the
+  print: **you** must. Call `check_progress` after the first layer and then
+  every few minutes while you can (use your environment's scheduling or loop
+  feature if it has one). Spaghetti, webbing/stringing between parts, a
+  detached or shifted part, or a missing section: `stop_print` and tell the
+  user what you saw.
+- If you can't keep checking (your turn is ending, no scheduling), say so
+  plainly: "No one is watching this print except the printer's own spaghetti
+  detector." Never imply you are watching when you aren't.
+- `monitor_events(since_seq)` lists state/step/layer changes, errors and
+  saved camera frames since you last looked.
 - `check_progress` returns the live camera frame next to a render of what the
   print should look like at the current layer, from the same viewpoint: compare
   them to spot failures.
