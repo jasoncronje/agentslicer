@@ -61,7 +61,7 @@ uv run python scripts/smoke.py  # printer-free end-to-end check
 claude plugin validate .
 ```
 
-CI runs the smoke test on Linux without a display, in Docker and on Windows. Releases: bump the version in `pyproject.toml` and `.claude-plugin/plugin.json`, then push a `vX.Y.Z` tag (publishes to PyPI).
+CI runs the smoke test on Linux without a display, in Docker and on Windows. Releases: bump the version in `pyproject.toml` only, commit, and push a `vX.Y.Z` tag. The release workflow publishes to PyPI, waits until the version is installable (PyPI plus uv's 10-minute index cache), and only then points the Claude Code plugin at it on `main`. Don't edit the plugin's version by hand.
 
 ## Tools
 

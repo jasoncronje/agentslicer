@@ -1,6 +1,10 @@
 name: release
-# Push a tag like v0.1.0 to build and publish to PyPI (trusted publishing:
-# configure this repo + workflow as a publisher for "agentslicer" on pypi.org).
+# Release: set the version in pyproject.toml, commit, push a matching tag (v0.1.2).
+# 1. builds and publishes to PyPI (trusted publishing, environment "pypi")
+# 2. waits until PyPI serves it, plus uv's 10-minute index cache, so every
+#    `uvx agentslicer@X.Y.Z` can resolve it
+# 3. only then points the Claude Code plugin at the new version on main, so
+#    users never get a plugin that launches a version they can't install yet.
 on:
   push:
     tags: ["v*"]
@@ -18,7 +22,45 @@ jobs:
       - name: Version matches tag
         run: |
           v=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
-          p=$(python3 -c "import json;print(json.load(open('.claude-plugin/plugin.json'))['version'])")
-          test "v$v" = "$GITHUB_REF_NAME" && test "$v" = "$p"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "pyproject has $v, tag is $GITHUB_REF_NAME"; exit 1; }
       - run: uv build
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  plugin:
+    needs: pypi
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Wait until PyPI serves the release
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          for i in $(seq 1 60); do
+            if curl -fsS "https://pypi.org/simple/agentslicer/" | grep -q "agentslicer-$v-py3-none-any.whl"; then
+              echo "on PyPI"; break
+            fi
+            sleep 10
+          done
+          curl -fsS "https://pypi.org/simple/agentslicer/" | grep -q "agentslicer-$v-py3-none-any.whl"
+          # uv caches PyPI's index for up to 10 minutes (max-age=600): let those expire
+          sleep 610
+      - name: Point the plugin at the new version
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          python3 - "$v" <<'EOF'
+          import json, sys
+          v = sys.argv[1]
+          p = ".claude-plugin/plugin.json"
+          j = json.load(open(p))
+          j["version"] = v
+          j["mcpServers"]["agentslicer"]["args"] = [f"agentslicer@{v}"]
+          open(p, "w").write(json.dumps(j, indent=2) + "\n")
+          EOF
+          if git diff --quiet; then echo "plugin already at $v"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "plugin: launch agentslicer $v (now on PyPI)"
+          git push origin HEAD:main
