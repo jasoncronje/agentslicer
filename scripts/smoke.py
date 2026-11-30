@@ -29,6 +29,13 @@ with tempfile.TemporaryDirectory() as tmp:
     print("ams:", p["ams_mapping"], p["warnings"])
     assert p["ok"] and p["ams_mapping"] == [0], p
 
+    # Orca's own support check: a 15 mm cantilever with support off must warn
+    t = orca.slice_models([ROOT / "test/cantilever_t.stl"], Path(tmp), "Bambu Lab P2S 0.4 nozzle",
+                          "0.20mm Standard @BBL P2S", ["Bambu PLA Basic @BBL P2S"], "supertack")
+    print("support warning:", t.get("orca_warnings"))
+    assert any("support generation" in w for w in t.get("orca_warnings", [])), t
+    assert not r.get("orca_warnings"), r
+
 hits = [h["key"] for h in settings.search("stringing")]
 assert "retraction_length" in hits, hits
 assert settings.describe(["wall_loops"])["wall_loops"]["type"] == "int"

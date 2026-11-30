@@ -35,10 +35,15 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    path (`preview_image`). Always put it in your reply as a Markdown image with
    that absolute path, e.g. `![preview](/abs/path.png)`, so the user sees what
    will print before deciding. Do the same for any `preview` you discuss.
-5. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
+5. **Supports.** If `slice` returns `needs_support: true` (Orca's own check found
+   floating regions, a cantilever or large overhangs with support off), never
+   just print it: tell the user, then re-slice with
+   `overrides={"enable_support": "1"}` (or re-orient) and show the new preview.
+   Also read every `orca_warnings` entry and pass it on.
+6. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
    layer) and `preview` (iso, top, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
-6. `plan_ams_mapping` to show which spool each filament will use; resolve any
+7. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%) with the user.
 
 ## Finding settings

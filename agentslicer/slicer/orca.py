@@ -112,7 +112,11 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
            "--curr-bed-type", BED_TYPES.get(bed_type, bed_type),
            "--load-settings", f"{_profile_path('machine', machine)};{_profile_path('process', process)}",
            "--load-filaments", ";".join(str(_profile_path("filament", f)) for f in filaments),
-           "--outputdir", str(out_dir), "--export-3mf", name]
+           "--outputdir", str(out_dir), "--export-3mf", name,
+           # Orca's slicing warnings (e.g. "needs support" while support is off) only
+           # reach result.json on Linux; its log has them on every platform.
+           "--debug", "2", "--logfile", str(out_dir / "orca.log")]
+    (out_dir / "orca.log").unlink(missing_ok=True)
     if arrange:
         cmd += ["--arrange", "1"]
     if orient:
@@ -127,9 +131,30 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
         errors = [l for l in log.splitlines() if re.search(r"error|fail|can not|invalid", l, re.I)]
         raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors[-5:]) or log[-500:]))
     _patch_model_id(out_3mf, _model_id(machine))
-    for junk in ("plate_1.gcode", "00000.log"):
+    warnings = _slicing_warnings(out_dir / "orca.log")
+    for junk in ("plate_1.gcode", "00000.log", "orca.log"):
         (out_dir / junk).unlink(missing_ok=True)
-    return {"file": str(out_3mf), **slice_info(out_3mf)}
+    result = {"file": str(out_3mf), **slice_info(out_3mf)}
+    if warnings:
+        result["orca_warnings"] = warnings
+    return result
+
+
+def _slicing_warnings(logfile: Path) -> list[str]:
+    """Orca's NON_CRITICAL slicing warnings, as the GUI shows them (OrcaSlicer.cpp logs
+    "plate N: found NON_CRITICAL slicing warnings: <text>"), e.g. PrintObject's
+    "It seems object X has large overhangs. Please re-orient the object or enable
+    support generation."."""
+    try:
+        text = logfile.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    for m in re.finditer(r"found NON_CRITICAL slicing warnings: (.+)", text):
+        w = m.group(1).strip()
+        if w not in out:
+            out.append(w)
+    return out
 
 
 def _patch_model_id(path: Path, model_id: str) -> None:

@@ -156,7 +156,9 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     find_settings lists every key with its allowed values. An unknown key fails the slice.
     filament_colors: one "#RRGGBB" per filament, e.g. the loaded AMS colours from
     printer_status; AMS matching uses them (Orca's default is orange #F2754E).
-    Returns the output file plus print time, weight and filament use, and an iso
+    orca_warnings carries Orca's own slicing warnings; needs_support=true means Orca's
+    support check found floating regions, cantilevers or large overhangs while support
+    is off. Returns the output file plus print time, weight and filament use, and an iso
     preview image of the toolpaths (also saved at preview_image). Always show that
     image to the user, e.g. as a Markdown image with its absolute path."""
     out = WORK / "sliced"
@@ -165,6 +167,12 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     result = orca.slice_models([Path(m) for m in models], out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
                                overrides, orient=auto_orient)
+    if any("support generation" in w for w in result.get("orca_warnings", [])):
+        result["needs_support"] = True
+        result["advice"] = ("Orca's support check says this model needs support, and support is "
+                            "off. Tell the user before printing; re-slice with overrides "
+                            "{'enable_support': '1'} (tree supports are Orca's default style) "
+                            "or re-orient, then show the new preview.")
     try:
         img, _ = _render_preview(Path(result["file"]), "iso")
         result["preview_image"] = str(img)
