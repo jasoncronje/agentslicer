@@ -32,6 +32,21 @@ NO_MATCH = 999999.0
 AMS_HT_FIRST_ID = 128  # AMS HT units report ids from 128 and index as ams_id + slot
 
 
+def tray_index(ams_id: int, slot: int) -> int:
+    """The tray index ams_mapping uses (Orca DevMapping.cpp _parse_tray_info)."""
+    return ams_id + slot if ams_id >= AMS_HT_FIRST_ID else ams_id * 4 + slot
+
+
+def tray_address(index: int) -> dict:
+    """tray_index backwards, as an ams_mapping2 entry. An AMS HT holds one spool, so
+    its index is its ams_id; a negative index is an unused filament."""
+    if index < 0:
+        return {"ams_id": UNSET, "slot_id": UNSET}
+    if index >= AMS_HT_FIRST_ID:
+        return {"ams_id": index, "slot_id": 0}
+    return {"ams_id": index // 4, "slot_id": index % 4}
+
+
 def _bambu_to_orca() -> dict[str, str]:
     try:
         from agentslicer.slicer import sync
@@ -115,8 +130,7 @@ def printer_trays(report: dict) -> list[dict]:
             if not t.get("tray_type"):
                 continue  # empty slot
             slot = int(t.get("id", 0))
-            index = ams_id + slot if ams_id >= AMS_HT_FIRST_ID else ams_id * 4 + slot
-            trays.append(_tray(t, index, ams_id, slot, to_orca))
+            trays.append(_tray(t, tray_index(ams_id, slot), ams_id, slot, to_orca))
     ext = external_tray(p)
     if ext.get("tray_type"):
         trays.append(_tray(ext, int(ext.get("id", VIRTUAL_MAIN)), VIRTUAL_MAIN, 0, to_orca, external=True))
@@ -258,6 +272,19 @@ def plan(path: Path, report: dict, plate: int = 1) -> dict:
                         "remain_pct": t["remain_pct"]} for t in trays]}
 
 
+def external_mapping(path: Path, plate: int = 1) -> tuple[list[int], list[dict]]:
+    """(ams_mapping, ams_mapping2) for printing every filament from the external spool,
+    as Orca builds them (SelectMachine.cpp get_ams_mapping_result): one entry per
+    filament preset in the file; a virtual tray goes out as -1 in ams_mapping, and as
+    ams_id 255 slot 0 in ams_mapping2 (DevMapping.cpp _parse_tray_info), 255/255 for a
+    filament the plate doesn't use."""
+    filaments, n_presets = file_filaments(path, plate)
+    v1 = [{"ams_id": UNSET, "slot_id": UNSET} for _ in range(n_presets)]
+    for f in filaments:
+        v1[f["index"]] = {"ams_id": VIRTUAL_MAIN, "slot_id": 0}
+    return [-1] * n_presets, v1
+
+
 # ---- Setting what a slot holds (Orca AMSMaterialsSetting::on_select_ok) ----
 
 VIRTUAL_DEPUTY = 254
@@ -274,7 +301,7 @@ def find_tray(report: dict, slot: int | None, external: bool) -> tuple[int, int,
         ams_id = int(unit.get("id", 0))
         for t in unit.get("tray", []) or []:
             s = int(t.get("id", 0))
-            if (ams_id + s if ams_id >= AMS_HT_FIRST_ID else ams_id * 4 + s) == slot:
+            if tray_index(ams_id, s) == slot:
                 return ams_id, s, t
     raise ValueError(f"no AMS slot {slot} on this printer")
 

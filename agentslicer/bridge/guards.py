@@ -100,7 +100,8 @@ def choose_ams(path: Path, report: dict, plate: int = 1, ams_slots: list[int] | 
     automatic plan must be seen first. An explicit ams_slots or external_spool is the
     caller's decision and is not planned or blocked."""
     if external_spool:
-        return {"use_ams": False, "ams_mapping": [], "ams_mapping2": None, "plan": None}
+        v0, v1 = ams.external_mapping(path, plate)
+        return {"use_ams": False, "ams_mapping": v0, "ams_mapping2": v1, "plan": None}
     if ams_slots is not None:
         return {"use_ams": True, "ams_mapping": list(ams_slots), "ams_mapping2": None, "plan": None}
     plan = ams.plan(path, report, plate)

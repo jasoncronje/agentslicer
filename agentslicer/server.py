@@ -10,8 +10,10 @@ import functools
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -68,9 +70,26 @@ def _readable(fn):
     def wrapper(*a, **kw):
         try:
             return fn(*a, **kw)
+        except subprocess.TimeoutExpired as e:
+            raise ToolError(_timed_out(e)) from e
+        except zipfile.BadZipFile as e:
+            raise ToolError(f"BadZipFile: {e}. A 3MF is a zip archive and this file isn't one: "
+                            "pass a .3mf, for a sliced file the .gcode.3mf path that slice "
+                            "returned (an STL, STEP or OBJ has to be sliced first), and slice "
+                            "again if the file is damaged or still being written.") from e
         except (orca.SliceError, layout.LayoutError, orca_printers.PrinterNotFound, RuntimeError, TimeoutError, OSError, KeyError, ValueError) as e:
             raise ToolError(f"{type(e).__name__}: {e}") from e
     return wrapper
+
+
+def _timed_out(e: subprocess.TimeoutExpired) -> str:
+    cmd = e.cmd if isinstance(e.cmd, (list, tuple)) else [e.cmd]
+    if "--slice" not in cmd:
+        return f"TimeoutExpired: {Path(str(cmd[0])).name} ran longer than {e.timeout:g} seconds and was stopped"
+    return (f"SliceTimeout: the slice ran longer than {e.timeout:g} seconds and was stopped; "
+            "nothing was sliced. Try fewer models per slice, a thicker layer_height, less "
+            "support or infill, or a simpler mesh (a very dense STL slices slowly). Slicing "
+            "the same input again unchanged will most likely time out again.")
 
 
 def _printer(name: str | None = None) -> Printer:
@@ -138,9 +157,16 @@ def list_profiles(kind: str, contains: str = "P2S") -> dict:
     (names without a nozzle suffix are for the 0.4 mm nozzle).
     `custom` are the user's own presets from Orca (matched on their name or the system
     preset they build on); prefer one when it fits the user's filament or job. Every
-    tool that takes a profile name takes these too."""
-    return {"system": orca.list_profiles(kind, contains, user=False),
-            "custom": orca.user_custom(kind, contains)}
+    tool that takes a profile name takes these too.
+    `library` (filaments only) are from Orca's filament library: other brands (Overture,
+    eSUN, Polymaker, Elegoo...), matched on their name or a printer they are made for.
+    Search by brand or material (contains="Overture"): the ones ending "@System" fit
+    every printer and never match a printer name. slice takes them by name."""
+    out = {"system": orca.list_profiles(kind, contains, user=False),
+           "custom": orca.user_custom(kind, contains)}
+    if kind == "filament":
+        out["library"] = orca.library_filaments(contains)
+    return out
 
 
 @mcp.tool(annotations=READ)
@@ -375,6 +401,13 @@ def _tidy_work() -> None:
     slices left behind. Never anything from the last day: a print may be running from it."""
     orca.prune(WORK / "sliced", KEEP_SLICED, pattern="*.gcode.3mf")
     orca.prune(WORK / "jobs", 0)
+    placed = WORK / "placed"  # where slices put their parts before they got job folders
+    if placed.is_dir():
+        orca.prune(placed, 0)
+        try:
+            placed.rmdir()
+        except OSError:  # still holds something from the last day
+            pass
 
 
 def _machine_bed(machine: str) -> dict:

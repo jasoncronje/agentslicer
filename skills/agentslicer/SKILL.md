@@ -161,6 +161,13 @@ or "0.20mm Gridfinity Bins @BBL P2S"). When the user names a brand or a job that
 custom preset matches, use it for `slice`, `find_settings` and `set_ams_filament`
 rather than a generic system preset, and say which one you used.
 
+For filaments it also returns `library`: Orca's filament library of other brands
+(Overture, eSUN, Polymaker, Elegoo...). Look there when the user's brand has no
+system or custom preset: search by brand or material (`contains="Overture"`), since
+the ones ending "@System" fit every printer and don't match a printer name. Prefer
+one made for the user's printer ("... @BBL P2S") over the "@System" one, and a
+custom preset over both. `slice` takes them by name; `set_ams_filament` doesn't.
+
 ## Finding settings
 
 `find_settings` covers all of Orca's 600+ settings:

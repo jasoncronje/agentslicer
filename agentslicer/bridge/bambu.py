@@ -104,6 +104,7 @@ class Printer:
         # Orca hands these to Bambu's closed network plugin, which builds the JSON.
         # Values from Orca source: PrintOption::getValueInt (off=0, on=1, auto=2)
         # and bed_type_to_gcode_string (plate type names, see BED_TYPES).
+        from agentslicer.bridge.ams import tray_address
         mode = {"off": 0, "on": 1, "auto": 2}
         mapping = ams_mapping or []
         ack = self.request({"print": {
@@ -122,8 +123,7 @@ class Printer:
             "vibration_cali": False, "layer_inspect": layer_inspect,
             "use_ams": use_ams, "ams_mapping": mapping,
             "ams_mapping2": ams_mapping2 if ams_mapping2 is not None else
-                [{"ams_id": s // 4, "slot_id": s % 4} if s >= 0 else {"ams_id": 255, "slot_id": 255}
-                 for s in mapping],
+                [tray_address(s) for s in mapping],
         }}, wait_for=lambda d: d.get("print", {}).get("command") == "project_file"
               and "result" in d["print"])
         echo = (ack or {}).get("print", {})
@@ -304,6 +304,15 @@ STAGES = {
     58: 'Thermal Preconditioning for first layer optimization',
     65: 'Calibrating the detection position of nozzle clumping',
 }
+IDLE_STAGE = 255  # reported with no step running; Orca shows nothing for it
+
+
+def stage_name(stg_cur) -> str | None:
+    """The step's name, None when there is none. Orca's get_stage_string returns an
+    empty string for any value it doesn't know; here an unknown step keeps its number."""
+    if stg_cur is None or stg_cur < 0 or stg_cur == IDLE_STAGE:
+        return None
+    return STAGES.get(stg_cur, f"unknown ({stg_cur})")
 
 
 # Slicer curr_bed_type -> wire bed_type (Orca PrintConfig.hpp bed_type_to_gcode_string)
@@ -403,7 +412,7 @@ def summarize(report: dict) -> dict:
     lights = p.get("lights_report", [])
     return {
         "state": p.get("gcode_state"),
-        "step": STAGES.get(p.get("stg_cur"), None if p.get("stg_cur", -1) < 0 else f"unknown ({p.get('stg_cur')})"),
+        "step": stage_name(p.get("stg_cur")),
         "progress_pct": p.get("mc_percent"),
         "remaining_min": p.get("mc_remaining_time"),
         "layer": [p.get("layer_num"), p.get("total_layer_num")],
