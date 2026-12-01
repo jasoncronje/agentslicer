@@ -110,3 +110,16 @@ def test_same_job_accepts_a_shortened_printer_name():
     assert bambu.same_job(f, "bracket-20261130-17") is True
     assert bambu.same_job(f, "bracket") is False          # too short to identify it
     assert bambu.same_job(f, "bracket-20261201-090000-aaaa") is False
+
+
+def test_newer_file_version_is_read_from_orcas_log(tmp_path):
+    from agentslicer.slicer import orca
+    log = tmp_path / "orca.log"
+    log.write_text("cli mode, Current OrcaSlicer Version 2.5.3\n"
+                   "Version Check: File Version 2.6.0.51 not supported by current cli version 2.5.3\n")
+    assert orca._newer_file(log) == "2.6.0.51"
+    assert orca._log_errors(log) == [
+        "Version Check: File Version 2.6.0.51 not supported by current cli version 2.5.3"]
+    log.write_text("cli mode, Current OrcaSlicer Version 2.5.3\n")
+    assert orca._newer_file(log) is None and orca._log_errors(log) == []
+    assert orca._newer_file(tmp_path / "missing.log") is None

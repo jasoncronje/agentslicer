@@ -467,14 +467,29 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
     cmd += [str(Path(m).resolve()) for m in models]
     # The CLI writes its temp 3MF relative to the cwd, so run inside the scratch folder.
     work.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-    log = (r.stdout + r.stderr).strip()
+    def run(extra: list[str]):
+        r = subprocess.run(cmd[:1] + extra + cmd[1:], cwd=work, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return r, (r.stdout + r.stderr).strip()
+
+    r, log = run([])
+    newer = None
+    if r.returncode != 0 or not tmp_3mf.exists():
+        newer = _newer_file(work / "orca.log")
+        if newer:  # a project saved by a newer slicer: Orca's GUI opens these with a warning
+            (work / "orca.log").unlink(missing_ok=True)
+            r, log = run(["--allow-newer-file"])
     if r.returncode != 0 or not tmp_3mf.exists():
         errors = [l for l in log.splitlines() if re.search(r"error|fail|can not|invalid", l, re.I)]
-        raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors[-5:]) or log[-500:])
+        errors = _log_errors(work / "orca.log") + errors[-5:]
+        raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors) or log[-500:])
                          + f" (log: {work / 'orca.log'})")
     _patch_model_id(tmp_3mf, _model_id(machine))
     warnings = _slicing_warnings(work / "orca.log")
+    if newer:
+        warnings.insert(0, f"This project was saved by a newer slicer (file version {newer}) than "
+                           "the installed OrcaSlicer; it was sliced anyway, but settings this "
+                           "Orca doesn't know were ignored. Check the preview.")
     # moved in only once complete, so a reader never sees a half-written file
     out_3mf = Path(shutil.move(tmp_3mf, out_dir / name))
     shutil.rmtree(work, ignore_errors=True)
@@ -482,6 +497,29 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
     if warnings:
         result["orca_warnings"] = warnings
     return result
+
+
+def _newer_file(logfile: Path) -> str | None:
+    """The file version Orca's CLI refused as newer than itself ("Version Check: File
+    Version X not supported by current cli version Y", OrcaSlicer.cpp), else None."""
+    try:
+        m = re.search(r"File Version (\S+) not supported by current cli version",
+                      logfile.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def _log_errors(logfile: Path, limit: int = 5) -> list[str]:
+    """The last error lines of Orca's log, without their timestamp prefix: the CLI often
+    prints only "run found error" and keeps the reason here."""
+    try:
+        lines = logfile.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    hits = [re.sub(r"^\[[^\]]*\]\s*(\[[^\]]*\]\s*)*", "", l).strip()
+            for l in lines if re.search(r"\[error\]|\[fatal\]|not supported", l, re.I)]
+    return list(dict.fromkeys(h for h in hits if h))[-limit:]
 
 
 def _slicing_warnings(logfile: Path) -> list[str]:

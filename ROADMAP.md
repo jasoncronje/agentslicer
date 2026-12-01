@@ -113,6 +113,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 10. Follow the user's Orca choices instead of fixed defaults
 
+- **Status:** mostly done, merged 2026-11-30 (`b73dcdb`). `slice`, `start_print`, `find_settings` and `plate_layout` follow Orca's saved choices and return a `used` block. A real default slice resolved every value from Orca. Left: `list_profiles` still filters on "P2S" by default; `compatible_printers_condition` is not evaluated; the camera plate check is skill wording for Supertack only; whether the P2S reads the plate marker itself is not checked.
 - **Type:** bug (same family as item 9: the user's own setup is silently ignored)
 - **Where:** `agentslicer/server.py`, the defaults of `slice`, `start_print`, `find_settings`, `plate_layout`, `list_profiles`
 - **Problem:** the tools fall back to fixed values without saying so, although Orca's config already holds the user's choices:
@@ -130,6 +131,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 11. A project 3MF's own filaments and printer are ignored
 
+- **Status:** done, merged 2026-11-30 (`b3f8454`). Checked with a real two-filament project: the refusal fires, and both the opt-out and a two-filament slice work. Known false alarm: that file names two filaments on its objects but its plate prints with one, so it was refused until given two profiles or `keep_model_filaments=true`. Left: `support_filament` and similar process-level filaments aren't counted as used.
 - **Type:** bug (*unverified*)
 - **Where:** `agentslicer/server.py`, `slice`; `agentslicer/slicer/orca.py`, `project_process_settings`
 - **Problem:** only a project's process settings are read. Its filament list (how many, which materials and colours) and the printer it was made for are not. A four-colour MakerWorld file sliced with the default single PLA may come out in one colour or fail, and a file made for PETG is sliced as PLA, without a word.
@@ -145,6 +147,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 13. Pause and resume
 
+- **Status:** built, merged 2026-11-30 (`31c7979`). Never sent to a real printer: try pause then resume during a print, and each in the wrong state.
 - **Type:** feature
 - **Problem:** the only response to a suspected failure is `stop_print`, which can't be undone. An agent that isn't sure what it sees in the camera has no safe option.
 - **Build:** `pause_print` and `resume_print` (Orca's `command_task_pause` / `command_task_resume`). Resume moves the printer, so it needs the user's OK like `start_print`. Update the skill: pause when unsure, stop when sure.
@@ -159,6 +162,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 15. HMS errors aren't explained
 
+- **Status:** done, merged 2026-11-30 (`31c7979`). Texts verified against the cached Bambu table; not yet seen with a live HMS message.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `_error_text`
 - **Problem:** `error_text` only translates `print_error`. The `errors` list (HMS codes) is passed through raw, although the downloaded table already holds the `device_hms` texts. The MCP instructions say error codes are explained.
@@ -181,6 +185,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 18. The skill promises things the tools don't do
 
+- **Status:** done, merged 2026-11-30 (`31c7979`).
 - **Type:** docs
 - **Where:** `skills/agentslicer/SKILL.md`
 - **Problem:** it mentions thin-wall checks in `analyze_print`, "`clear_error` with resume" and raw moves. None exist.
@@ -263,6 +268,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 Each is small; batch them.
 
+- **Done (2026-11-30):** ~~Projects saved by a newer slicer fail with no reason given~~: found while testing item 11. Orca's CLI refuses a 3MF with a newer file version and only says "run found error". `slice_models` now retries with `--allow-newer-file`, adds a warning to `orca_warnings`, and puts the log's error lines into every slice error.
 - **Some Orca warnings may be dropped** (*unverified*): only lines matching "NON_CRITICAL slicing warnings" are read from Orca's log. Path conflicts between objects, parts outside the plate and filament temperature mismatches may be logged differently and lost. `agentslicer/slicer/orca.py`, `_slicing_warnings`.
 - **Filament and printer compatibility isn't checked** (*unverified*): a filament profile for one nozzle size can be combined with a machine profile for another. Check `compatible_printers` before slicing.
 - **Idle step reads "unknown (255)"** (*unverified*): some Bambu firmware reports `stg_cur` 255 when idle. Treat it as no step. `agentslicer/bridge/bambu.py`, `summarize`.
