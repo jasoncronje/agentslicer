@@ -5,10 +5,10 @@ Findings from an independent review of AgentSlicer against OrcaSlicer (2026-11-3
 How the findings were checked:
 
 - Everything comes from reading the code. Nothing was reproduced on a printer.
-- Two items were checked against Orca v2.5.3's source: the Windows config checksum (item 6) and the AMS matching port (item 2).
+- Two items were checked against Orca v2.5.3's source: the Windows config checksum (item 9) and the AMS matching port (item 2).
 - Items marked *unverified* are likely from the code but depend on printer or Orca behaviour that wasn't tested.
 
-Ranking rule: things that can ruin or mis-start a print come first, then wrong answers and broken platforms, then the features most people will hit, then everything else.
+Ranking rule: things that can ruin or mis-start a print come first, then the owner's three priorities (items 6 to 8), then wrong answers and broken platforms, then the features most people will hit, then everything else.
 
 ## Tier 1: can ruin or mis-start a print
 
@@ -49,110 +49,145 @@ Fix these before adding features.
 - **Problem:** it never checks that the printer is printing the file it was given. The sliced file is also named after the first model and overwritten on every slice, so re-slicing a model mid-print replaces the toolpaths being compared.
 - **Fix:** compare the printer's `subtask_name` with the file and refuse on a mismatch. Give every slice a unique output name (timestamp or short hash), as previews already have.
 
-## Tier 2: wrong answers, broken platforms, missing safety controls
+## Tier 2: owner priorities, wrong answers, broken platforms
 
-### 6. Printer tools likely fail on Windows
+### 6. More printers than the P2S
+
+- **Type:** feature (owner priority)
+- **Problem:** only Bambu printers work (`VENDOR = "BBL"`), and only the P2S is tested. Known or likely breaks on other Bambu models:
+  - `camera_frame` reads RTSPS on port 322. The A1 and P1 series send JPEG frames over their own protocol on port 6000, so the camera, the bed-empty check and `check_progress` won't work there (*unverified*).
+  - The `project_file` start command (`url: ftp://...`) is the wire format captured from a P2S.
+  - Two-nozzle printers (H2D) need a nozzle per filament in the mapping.
+  - `check_progress` draws with the P2S lens and bed (item 22).
+- **Build:** in this order:
+  1. Verify each Bambu model (A1, A1 mini, P1S, X1C, H2D) end to end and record what was tested per model in the README.
+  2. Add the port 6000 camera reader for A1 and P1.
+  3. Capture each family's `project_file` payload from Orca as a fixture, like `orca-project_file-p2s.json`.
+  4. Other brands (Klipper/Moonraker, OctoPrint, Prusa Connect): unpack their vendor profiles for slicing, then a second bridge for printing.
+
+### 7. Multiple connected printers
+
+- **Type:** feature and bug (owner priority)
+- **Where:** `agentslicer/server.py` (tool defaults, the `_monitor` global)
+- **Problem:** every printer tool takes `printer`, but the rest assumes one P2S:
+  - `list_profiles`, `find_settings`, `slice` and `plate_layout` default to P2S profiles whatever printer is chosen.
+  - There is one background watcher. Starting monitoring on a second printer returns `already_running` for the first, and `start_print` on printer B reports printer A's monitor as its own.
+  - Nothing shows all printers at once, so an agent can't pick the idle one or the one with the right filament loaded.
+  - Only printers in Orca's LAN list are found; cloud-bound printers don't appear.
+- **Build:**
+  1. `slice(printer=...)` picks the machine profile from that printer's model and nozzle (`_machine_model` already resolves the model), and its filament defaults from what is loaded.
+  2. One monitor per printer serial; `monitor_events` and `stop_monitoring` take `printer`.
+  3. `list_printers` returns each printer's state, nozzle and loaded filaments.
+  4. Item 1's match check, so a file can't go to the wrong printer.
+
+### 8. AMS filament management
+
+- **Type:** feature (owner priority, in progress)
+- **Done:** `set_ams_filament` sets or clears what a slot or the external spool holds (commit `55b08f8`, released in 0.1.5), refusing RFID spools and busy printers.
+- **Still missing:**
+  - Load and unload a filament (heats and moves, so it needs the user's OK).
+  - Slice with what is loaded: pick filament profiles and colours for `slice` from the AMS trays instead of passing them by hand.
+  - Pressure advance (K) profile per slot, as Orca's slot editor offers.
+  - AMS settings: read on insert, read on power-up, auto-refill from a matching spool.
+  - Drying on AMS units that support it.
+  - Remaining filament against the sliced job: warn when a spool won't finish the print, not only under 10%.
+- **Also:** `start_print` should refuse on mapping warnings (item 2), and manual `ams_slots` must be right for AMS HT units (Tier 5).
+
+### 9. Printer tools likely fail on Windows
 
 - **Type:** bug (checked against Orca's source, not run on Windows)
 - **Where:** `agentslicer/bridge/orca_printers.py`, `_load`
 - **Problem:** on Windows, Orca appends a `# MD5 checksum ...` line to `OrcaSlicer.conf`. The plain `json.loads` rejects it, so every printer tool errors. CI doesn't catch it because the smoke test uses no printer.
 - **Fix:** strip a trailing `# MD5 checksum` line before parsing. Add a fixture config with the checksum line to the smoke test.
 
-### 7. Pause and resume
+### 10. Pause and resume
 
 - **Type:** feature
 - **Problem:** the only response to a suspected failure is `stop_print`, which can't be undone. An agent that isn't sure what it sees in the camera has no safe option.
 - **Build:** `pause_print` and `resume_print` (Orca's `command_task_pause` / `command_task_resume`). Resume moves the printer, so it needs the user's OK like `start_print`. Update the skill: pause when unsure, stop when sure.
 
-### 8. Parallel slices collide
+### 11. Parallel slices collide
 
 - **Type:** bug
 - **Where:** `agentslicer/server.py` (`WORK / "sliced"`, `WORK / "placed"`), `agentslicer/slicer/orca.py` (`orca.log`), `agentslicer/slicer/layout.py` (`write_placed` deletes every `*.stl`)
 - **Problem:** two `slice` calls at once share one output folder, one log file and one `placed` folder that is wiped on each call. Agents do call tools in parallel.
 - **Fix:** one working folder per slice. This also gives item 5 its unique file names.
 
-### 9. One background watcher for all printers
-
-- **Type:** bug
-- **Where:** `agentslicer/server.py`, `start_monitoring` (the `_monitor` global)
-- **Problem:** starting monitoring on a second printer returns `already_running` for the first one, and `start_print` on printer B reports printer A's monitor as its own.
-- **Fix:** one monitor per printer serial; `monitor_events` and `stop_monitoring` take `printer`.
-
-### 10. HMS errors aren't explained
+### 12. HMS errors aren't explained
 
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `_error_text`
 - **Problem:** `error_text` only translates `print_error`. The `errors` list (HMS codes) is passed through raw, although the downloaded table already holds the `device_hms` texts. The MCP instructions say error codes are explained.
 - **Fix:** build each HMS code from its `attr` and `code` fields and look it up in `device_hms`.
 
-### 11. Multi-plate results are mixed and incomplete
+### 13. Multi-plate results are mixed and incomplete
 
 - **Type:** bug, then feature
 - **Where:** `agentslicer/slicer/orca.py`, `slice_info`
 - **Problem:** time and weight are plate 1's, but the filament list adds every plate's entries. The previews returned with a slice are plate 1 only.
 - **Fix:** report estimates per plate, plus totals. Return a plate view for each plate.
 
-### 12. The CLI's `print` skips AMS matching
+### 14. The CLI's `print` skips AMS matching
 
 - **Type:** bug
 - **Where:** `agentslicer/bridge/bambu.py`, `main`
 - **Problem:** `agentslicer-printer print` without `--ams-mapping` sends AMS on with an empty mapping. The MCP tool plans the mapping; the CLI doesn't.
 - **Fix:** run `ams.plan` in the CLI path too, with the same refusal rules as item 2.
 
-### 13. The skill promises things the tools don't do
+### 15. The skill promises things the tools don't do
 
 - **Type:** docs
 - **Where:** `skills/agentslicer/SKILL.md`
 - **Problem:** it mentions thin-wall checks in `analyze_print`, "`clear_error` with resume" and raw moves. None exist.
-- **Fix:** remove them, or build them (resume comes with item 7).
+- **Fix:** remove them, or build them (resume comes with item 10).
 
 ## Tier 3: the features most users will hit
 
-### 14. User presets
+### 16. User presets
 
 - **Type:** feature
 - **Problem:** only system profiles can be used. Custom filament and process presets saved in Orca are invisible, so tuned settings are ignored.
 - **Build:** read the user preset folder in Orca's data dir, list them in `list_profiles`, and resolve their `inherits` against the system tree.
 
-### 15. Scale, mirror and orientation
+### 17. Scale, mirror and orientation
 
 - **Type:** feature
 - **Problem:** parts can only be moved in X/Y and rotated about Z. There is no scale, mirror, or choice of which face sits on the bed (only Orca's auto-orient).
 - **Build:** add `scale`, `mirror` and a full rotation to `placements`; `layout.py` already transforms the meshes.
 
-### 16. Assign filaments to parts
+### 18. Assign filaments to parts
 
 - **Type:** feature
 - **Problem:** several filaments can be listed, but nothing says which part prints in which. Multi-colour only works with a 3MF that was already painted.
 - **Build:** a `filament` per part in `placements`, written as a 3MF with per-object extruder instead of plain STLs.
 
-### 17. Keep per-object settings, modifiers and paint through `pack` and `placements`
+### 19. Keep per-object settings, modifiers and paint through `pack` and `placements`
 
 - **Type:** feature (follows item 3)
 - **Problem:** these layouts re-write parts as plain STL, so per-object settings, painted supports, seams and colours are lost.
 - **Build:** write the placed plate as a 3MF that changes only each object's transform, keeping everything else in the file.
 
-### 18. Print options: timelapse, speed mode, skip object
+### 20. Print options: timelapse, speed mode, skip object
 
 - **Type:** feature
 - **Problem:** timelapse is hard-coded off. Print speed (silent / standard / sport / ludicrous) and skipping a failed object mid-print aren't available.
 - **Build:** `timelapse` on `start_print`; `set_print_speed`; `skip_objects` using the object ids in the sliced file.
 
-### 19. Packing ignores the prime tower and brims
+### 21. Packing ignores the prime tower and brims
 
 - **Type:** bug (*unverified*)
 - **Where:** `agentslicer/slicer/layout.py`, `pack` and `check`
 - **Problem:** `pack` places bounding boxes only. With several filaments the prime tower isn't reserved, and brims wider than the spacing merge.
 - **Fix:** reserve the tower's footprint when more than one filament is used, and add the brim width to the spacing.
 
-### 20. `check_progress` only knows the P2S camera
+### 22. `check_progress` only knows the P2S camera
 
 - **Type:** bug / feature
 - **Where:** `agentslicer/render/preview.py`, `render_camera` (`camera_name="p2s"`, `bed=(256, 256)`)
 - **Problem:** on any other printer the expected render is drawn with the P2S lens and bed, so it won't line up.
 - **Fix:** pick the camera model from the printer's model, take the bed from the sliced file, and say plainly when there is no calibration for that model.
 
-### 21. Previews by filament
+### 23. Previews by filament
 
 - **Type:** feature
 - **Problem:** previews colour by feature only. A multi-colour print can't be checked for which colour goes where.
@@ -160,31 +195,25 @@ Fix these before adding features.
 
 ## Tier 4: wider scope
 
-### 22. Calibration prints
+### 24. Calibration prints
 
 - **Type:** feature
 - **Problem:** none of Orca's calibration tests (flow rate, pressure advance, temperature tower, retraction, max volumetric speed) can be made.
 - **Build:** start with temperature tower and flow rate; an agent that can read the camera could guide the user through reading the result.
 
-### 23. Layer features
+### 25. Layer features
 
 - **Type:** feature
 - **Problem:** no pause at a layer, colour change at a layer, or variable layer height.
 - **Build:** pause and colour change as per-layer custom G-code written into the project 3MF.
 
-### 24. More live control
+### 26. More live control
 
 - **Type:** feature
-- **Problem:** no AMS load/unload, nozzle or bed temperature, fans or homing.
+- **Problem:** no nozzle or bed temperature, fans or homing. (AMS load/unload is in item 8.)
 - **Build:** each as its own tool, all behind the user's OK, since they heat or move the printer.
 
-### 25. More printers
-
-- **Type:** feature
-- **Problem:** Bambu only (`VENDOR = "BBL"`), tested on the P2S only. The `project_file` wire format (`url: ftp://...`) is the P2S's.
-- **Build:** first verify other Bambu models (A1, P1S, X1C, H2D). Other brands (Klipper/Moonraker, OctoPrint, Prusa Connect) need a second bridge and the vendor's profiles unpacked; slicing for them is the smaller half.
-
-### 26. Verify the printer's certificate
+### 27. Verify the printer's certificate
 
 - **Type:** security
 - **Where:** `agentslicer/bridge/bambu.py` (MQTT, FTPS, RTSPS all skip verification)
@@ -205,7 +234,6 @@ Each is small; batch them.
 - **A new connection per call:** every status read opens MQTT and sends `pushall`. Bambu advises against frequent `pushall` on P1 and A1 printers (*unverified* there). Reuse the monitor's connection when it is running.
 - **A final frame can be missed:** the monitor skips a frame when one is already being captured, including the one on finish or fail. `agentslicer/bridge/monitor.py`, `_grab`.
 - **Generic filaments can't be chosen:** `OrcaFilamentLibrary` is unpacked but `list_profiles` reads only the Bambu manifest.
-- **`uv.lock` is stale:** the committed lock still names version 0.1.3.
 
 ## What already works well
 
