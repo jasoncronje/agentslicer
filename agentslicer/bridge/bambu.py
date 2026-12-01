@@ -110,7 +110,7 @@ class Printer:
             # As Orca sends it. The printer moves the file to /cache after a
             # print, so it must be re-uploaded for every job (see print_file).
             "file": name, "url": f"ftp://{name}",
-            "subtask_name": Path(name).name.removesuffix(".3mf").removesuffix(".gcode"),
+            "subtask_name": job_name(name),
             "project_id": "0", "profile_id": "0", "task_id": "0", "subtask_id": "0",
             "md5": md5, "cfg": "0", "timelapse": timelapse,
             "bed_type": bed_type, "bed_leveling": False,
@@ -131,8 +131,7 @@ class Printer:
 
     def print_file(self, local: Path, **opts) -> dict:
         """Upload a sliced 3MF as NAME.gcode.3mf (Orca's naming) and start it."""
-        base = local.name.removesuffix(".3mf").removesuffix(".gcode")
-        name = f"{base}.gcode.3mf"
+        name = f"{job_name(local)}.gcode.3mf"
         self.upload(local, remote_name=name)
         md5 = hashlib.md5(local.read_bytes()).hexdigest().upper()
         return self.start_print(name, md5=md5, bed_type=bed_type_of(local), **opts)
@@ -311,6 +310,20 @@ def bed_type_of(path: Path) -> str:
         cfg = z.read("Metadata/project_settings.config").decode()
     m = re.search(r'"curr_bed_type":\s*"([^"]*)"', cfg)
     return BED_TYPES.get(m.group(1), "auto") if m else "auto"
+
+
+def job_name(file: Path | str) -> str:
+    """The job name a file gets when printed (subtask_name: the printer's screen and
+    its status report show it): the file name without .gcode.3mf."""
+    return Path(file).name.removesuffix(".3mf").removesuffix(".gcode")
+
+
+def same_job(file: Path | str, printer_job: str | None) -> bool | None:
+    """Whether the printer's reported job (subtask_name) is this file; None when the
+    printer reports no job name, so it can't be told."""
+    if not (printer_job or "").strip():
+        return None
+    return job_name(printer_job.strip()) == job_name(file)
 
 
 def summarize(report: dict) -> dict:

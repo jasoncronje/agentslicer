@@ -20,7 +20,7 @@ from mcp.types import ToolAnnotations
 from agentslicer.bridge import ams as amsmap
 from agentslicer.bridge import guards
 from agentslicer.bridge import orca_printers
-from agentslicer.bridge.bambu import Printer, summarize
+from agentslicer.bridge.bambu import Printer, job_name, same_job, summarize
 from agentslicer.bridge.monitor import Monitor
 from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
@@ -31,6 +31,7 @@ from agentslicer.slicer import settings as slicer_settings
 WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expanduser()
 HMS_HOST = "e.bambulab.com"  # AppConfig::get_hms_host (product environment)
 HMS_MAX_AGE = 7 * 86400
+KEEP_SLICED = 50  # newest sliced files kept; nothing younger than a day is ever deleted
 
 mcp = MCPServer(
     name="agentslicer",
@@ -183,11 +184,14 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     placements read STL/OBJ/3MF, split 3MFs into one part per object, and slice plain
     meshes: per-object settings and painted supports in a 3MF are not kept (its print
     settings are). arrange_rotations: let Orca's arrange rotate parts (denser).
+    Every slice writes a new file with a unique name (<model>-<date>-<time>-<id>
+    .gcode.3mf, also the job name on the printer's screen); earlier slices are kept, so
+    pass the returned `file` on to preview, analyze_print, start_print and check_progress.
     Returns the output file plus print time, weight and filament use, an iso preview of
     the toolpaths and a plate view of the whole bed with each part labelled (paths in
     preview_image / plate_image). Always show both images to the user, e.g. as
     Markdown images with their absolute paths."""
-    out = WORK / "sliced"
+    out, job = WORK / "sliced", orca.job_dir(WORK / "jobs")
     kept, kept_notes = {}, []
     if keep_model_settings:
         for m in models:
@@ -212,12 +216,13 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
         laid_out = placements if placements is not None else layout.pack(
             parts, bed, spacing, rotate=True)
         layout_warnings = layout.check(parts, laid_out, bed)
-        paths = layout.write_placed(parts, laid_out, WORK / "placed")
+        paths = layout.write_placed(parts, laid_out, job / "placed")
     result = orca.slice_models(paths, out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
                                overrides, orient=auto_orient,
                                arrange=laid_out is None and arrange == "orca",
-                               arrange_rotations=arrange_rotations)
+                               arrange_rotations=arrange_rotations, work_dir=job)
+    _tidy_work()
     if laid_out is not None:
         result["placements"] = laid_out
     if layout_warnings:
@@ -254,6 +259,13 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     except Exception as e:  # a slice is still usable without its pictures
         result["preview_error"] = str(e)
     return [*images, json.dumps(result)]
+
+
+def _tidy_work() -> None:
+    """Old sliced files beyond the newest KEEP_SLICED, and scratch folders that failed
+    slices left behind. Never anything from the last day: a print may be running from it."""
+    orca.prune(WORK / "sliced", KEEP_SLICED, pattern="*.gcode.3mf")
+    orca.prune(WORK / "jobs", 0)
 
 
 def _machine_bed(machine: str) -> dict:
@@ -641,33 +653,60 @@ def stop_monitoring() -> dict:
     return {"stopped": True, "log_dir": d}
 
 
+def _camera_image(pr: Printer) -> Image:
+    fd, tmp = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    try:
+        pr.frame(Path(tmp), width=1280)
+        return Image(data=Path(tmp).read_bytes(), format="jpeg")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 @mcp.tool(annotations=READ)
 @_readable
 def check_progress(file: str, plate: int = 1, printer: str | None = None) -> list:
     """Compare reality with the plan: a fresh camera frame next to a render of what the
     sliced file should look like at the printer's current layer, from the same camera
     viewpoint (calibrated P2S fisheye model). Use it to spot spaghetti, detached or
-    shifted parts, or missing sections."""
+    shifted parts, or missing sections.
+
+    file: the sliced file the print was started from. If the printer reports a different
+    job, only the camera frame comes back, with file_matches=false and both names: there
+    is nothing valid to compare. file_matches=null means the printer reported no job name,
+    so the file could not be confirmed. Before layer 1 there is no expected render either."""
     pr = _printer(printer)
-    status = _status(pr)
+    report = pr.report()
+    status = summarize(report)
+    job = (report.get("print", {}).get("subtask_name") or "").strip() or None
+    matches = same_job(file, job)
     layer = (status.get("layer") or [0, 0])[0] or 0
+    info = {"printer_layer": layer, "state": status.get("state"), "step": status.get("step"),
+            "progress_pct": status.get("progress_pct"), "printer_job": job,
+            "file_job": job_name(file), "file_matches": matches}
+    if matches is False:
+        info["note"] = (f"Not compared: the printer's job is {job!r}, but this file would "
+                        f"print as {job_name(file)!r}. The image is the camera frame only. "
+                        f"Call again with the file the print was started from.")
+        return [_camera_image(pr), json.dumps(info)]
+    unconfirmed = ("" if matches else " The printer reported no job name, so it could not be "
+                   "confirmed that it is printing this file.")
+    if layer < 1:
+        info["note"] = ("The printer has not started layer 1 yet, so there is nothing to "
+                        "compare. The image is the camera frame only." + unconfirmed)
+        return [_camera_image(pr), json.dumps(info)]
     tp = rgcode.load(Path(file), plate)
-    upto = max(0, min(layer, len(tp.layer_z)) - 1)
-    expected = WORK / "previews" / f"{Path(file).stem}-camera-{upto + 1}.png"
+    upto = min(layer, len(tp.layer_z)) - 1
+    # unique per render, so an image already shown in a chat never changes underneath it
+    expected = (WORK / "previews" / f"{job_name(file)}-camera-{upto + 1}"
+                f"-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}.png")
     rpreview.render_camera(tp, expected, upto_layer=upto, width=1280)
-    fd, tmp = tempfile.mkstemp(suffix=".jpg")
-    os.close(fd)
-    try:
-        pr.frame(Path(tmp), width=1280)
-        frame = Image(data=Path(tmp).read_bytes(), format="jpeg")
-    finally:
-        Path(tmp).unlink(missing_ok=True)
-    info = {"printer_layer": layer, "expected_upto_layer": upto + 1,
-            "state": status.get("state"), "step": status.get("step"),
-            "progress_pct": status.get("progress_pct"), "file_layers": len(tp.layer_z),
-            "note": "First image: camera. Second: expected print so far, rendered through the "
-                    "calibrated camera model (same viewpoint and lens), so parts should line up."}
-    return [frame, Image(path=expected), json.dumps(info)]
+    info.update(expected_upto_layer=upto + 1, file_layers=len(tp.layer_z),
+                expected_image=str(expected),
+                note="First image: camera. Second: expected print so far, rendered through the "
+                     "calibrated camera model (same viewpoint and lens), so parts should line "
+                     "up." + unconfirmed)
+    return [_camera_image(pr), Image(path=expected), json.dumps(info)]
 
 
 def main() -> None:

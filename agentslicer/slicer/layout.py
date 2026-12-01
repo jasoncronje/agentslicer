@@ -337,13 +337,12 @@ def check(parts: list[Part], placements: list[dict], bed_info: dict) -> list[str
 
 
 def write_placed(parts: list[Part], placements: list[dict], out_dir: Path) -> list[Path]:
-    """Rotate and move each part to its placement (resting on z=0); write binary STLs."""
+    """Rotate and move each part to its placement (resting on z=0); write binary STLs.
+    Give each call its own out_dir: same-named parts overwrite, nothing else is touched."""
     if len(placements) != len(parts):
         raise LayoutError(f"{len(placements)} placements for {len(parts)} parts (3MF files "
                           f"count one part per object; see plate_layout)")
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old in out_dir.glob("*.stl"):
-        old.unlink()
     paths, used = [], {}
     for p, pl in zip(parts, placements):
         r = float(pl.get("rotation", 0))
