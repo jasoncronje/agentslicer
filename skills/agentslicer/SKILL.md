@@ -19,6 +19,9 @@ the user must connect it in Orca's Device tab (LAN mode) first.
   the right plate installed. Tell the user what you saw.
 - Say which printer, file, plate, filament and AMS slots you will use, plus the
   estimated time and weight, and wait for "yes".
+- Never pass `accept_ams_warnings=true`, or pass a refused plan back as
+  `ams_slots`, on your own: show the user the warnings first and get their OK.
+  A wrong-printer or wrong-nozzle refusal has no override: re-slice.
 - `stop_print` is always allowed when the user asks or something is clearly
   wrong (spaghetti, detached part, crash); say what you saw.
 
@@ -91,7 +94,19 @@ support_top_z_distance, support_interface_spacing.
 ## Printing and watching
 
 - `start_print(file, user_confirmed=true)` re-uploads the file every time and
-  maps AMS slots automatically (refuses if a filament has no matching spool).
+  maps AMS slots automatically. It returns `error: "not started, ..."` instead
+  of printing when:
+  - the file was sliced for another printer model or nozzle size: slice again
+    with this printer's machine profile, don't work around it.
+  - a filament has no matching spool, or the AMS plan has any warning (colour
+    far off, spool under 10%, two filaments on one spool). The result holds the
+    plan: show it to the user. If they want it as it is, call again with the
+    returned `ams_slots` or `accept_ams_warnings=true`; otherwise fix the spool
+    (`set_ams_filament`, load another) and call again.
+- Your own `ams_slots` or `external_spool=true` is not checked for warnings, so
+  only pass them with a mapping the user has seen.
+- If the result has `warnings`, a check could not run (older file without a
+  printer id, printer not reporting its nozzle): tell the user which.
 - `start_print` starts the background watcher itself. It does not look at the
   print: **you** must. Call `check_progress` after the first layer and then
   every few minutes while you can (use your environment's scheduling or loop

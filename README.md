@@ -79,7 +79,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `printer_status` | State, current step, temps, AMS trays, error code + text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |
-| `start_print` | Upload + start with automatic AMS mapping; refuses unless `user_confirmed=true` |
+| `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`) |
 | `stop_print` / `clear_error` | Cancel a print / dismiss its error |
 | `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
 | `check_progress` | Camera frame next to a render of what should be printed by the current layer |

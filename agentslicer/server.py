@@ -18,6 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from agentslicer.bridge import ams as amsmap
+from agentslicer.bridge import guards
 from agentslicer.bridge import orca_printers
 from agentslicer.bridge.bambu import Printer, summarize
 from agentslicer.bridge.monitor import Monitor
@@ -360,8 +361,9 @@ def plan_ams_mapping(file: str, plate: int = 1, printer: str | None = None) -> d
     """Which AMS slot (or external spool) each filament in a sliced .gcode.3mf would print
     from, chosen exactly like Orca's Print dialog: same material type required, then
     closest colour, ties to the same filament. Includes warnings (nothing loaded for a
-    material, colour far off, spool nearly empty). start_print uses this automatically
-    when ams_slots is omitted."""
+    material, colour far off, spool nearly empty, two filaments on one spool).
+    start_print uses this automatically when ams_slots is omitted, and won't start while
+    it has warnings."""
     return amsmap.plan(Path(file), _printer(printer).report(), plate)
 
 
@@ -527,35 +529,40 @@ def chamber_light(on: bool, printer: str | None = None) -> dict:
 def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: bool = False,
                 bed_leveling: str = "auto", flow_calibration: str = "auto",
                 nozzle_offset_calibration: str = "auto", first_layer_inspection: bool = True,
-                plate: int = 1, external_spool: bool = False, printer: str | None = None) -> dict:
+                plate: int = 1, external_spool: bool = False, printer: str | None = None,
+                accept_ams_warnings: bool = False) -> dict:
     """Upload a sliced .gcode.3mf and start printing it. The printer heats and moves.
 
     Only call after checking camera_frame shows an empty bed AND the user has said yes
     in this conversation; set user_confirmed=true to record that.
-    AMS slots are chosen automatically (see plan_ams_mapping); refuses if a filament has
-    no matching spool. ams_slots overrides: tray index per filament preset in the file,
-    0-based (AMS 1 slot 1 = 0, -1 = unused). external_spool=true prints from the
-    external spool. Calibrations: off | on | auto (auto = as Orca)."""
+    Returns {"error": "not started, ..."} without starting when:
+    - the file was sliced for another printer model or nozzle size than this printer
+      (slice again for this printer). A side that can't be read doesn't block: the print
+      starts and "warnings" says what was not checked.
+    - the automatic AMS plan (see plan_ams_mapping) has no matching spool, or has any
+      warning: colour far off, spool under 10%, two filaments on one spool. The result
+      then holds the plan in ams_plan; show it to the user, then either pass the
+      returned ams_slots back or set accept_ams_warnings=true.
+    ams_slots overrides the plan: tray index per filament preset in the file, 0-based
+    (AMS 1 slot 1 = 0, -1 = unused). external_spool=true prints from the external
+    spool. Neither is checked for warnings. Calibrations: off | on | auto (auto = as
+    Orca)."""
     if not user_confirmed:
         return {"error": "not started: get the user's explicit OK, then pass user_confirmed=true"}
     pr = _printer(printer)
-    mapping2 = None
-    plan = None
-    if external_spool:
-        use_ams, mapping = False, []
-    elif ams_slots is not None:
-        use_ams, mapping = True, ams_slots
-    else:
-        plan = amsmap.plan(Path(file), pr.report(), plate)
-        if not plan["ok"]:
-            raise RuntimeError("no AMS match: " + "; ".join(plan["warnings"]))
-        use_ams, mapping, mapping2 = plan["use_ams"], plan["ams_mapping"], plan["ams_mapping2"]
-    pr.print_file(Path(file), plate=plate, use_ams=use_ams, ams_mapping=mapping,
-                  ams_mapping2=mapping2, leveling=bed_leveling, flow=flow_calibration,
+    pre = guards.preflight(Path(file), pr.report(), guards.printer_model(pr.serial), plate=plate,
+                           ams_slots=ams_slots, external_spool=external_spool,
+                           accept_ams_warnings=accept_ams_warnings)
+    if "error" in pre:
+        return pre
+    pr.print_file(Path(file), plate=plate, use_ams=pre["use_ams"], ams_mapping=pre["ams_mapping"],
+                  ams_mapping2=pre["ams_mapping2"], leveling=bed_leveling, flow=flow_calibration,
                   nozzle_offset=nozzle_offset_calibration, layer_inspect=first_layer_inspection)
     status = _status(pr)
-    if plan:
-        status["ams_plan"] = {"mapping": plan["mapping"], "warnings": plan["warnings"]}
+    if pre["plan"]:
+        status["ams_plan"] = pre["plan"]
+    if pre["warnings"]:
+        status["warnings"] = pre["warnings"]
     # Start the background watcher so frames and events are recorded from layer 1.
     try:
         status["monitoring"] = start_monitoring(printer=printer)
