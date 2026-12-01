@@ -223,47 +223,119 @@ def _is_intent(key: str, catalog: dict) -> bool:
     return s["kind"] == "process" and (s["page"] in INTENT_PAGES or s["group"] in INTENT_GROUPS)
 
 
-def project_process_settings(path: Path) -> dict:
-    """The print (process) settings a project .3mf changed from its own base profile,
-    e.g. a MakerWorld maker turning supports on. Compared against the profile the
-    project names (print_settings_id), so only the maker's deliberate changes carry
-    over to another printer's profile, not that printer's tuning."""
+def _project_config(path: Path) -> dict | None:
     try:
         with zipfile.ZipFile(path) as z:
             cfg = json.loads(z.read("Metadata/project_settings.config"))
     except (KeyError, OSError, ValueError, zipfile.BadZipFile):
-        return {}
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def _first(v) -> str:
+    """The process entry of a per-preset list: the print preset comes first, then one
+    entry per filament, then the printer (PresetBundle::full_fff_config)."""
+    if isinstance(v, list):
+        v = v[0] if v else ""
+    return v if isinstance(v, str) else ""
+
+
+def _changed_keys(cfg: dict) -> set[str] | None:
+    """The process keys the project records as differing from its system parent
+    (different_settings_to_system[0], read back by PresetBundle::load_config_file_config
+    as different_values[0]); None when the file doesn't carry the list. Orca leaves the
+    list out when every entry is empty, so None is not "nothing changed"."""
+    if "different_settings_to_system" not in cfg:
+        return None
+    # escape_strings_cstyle: ';'-separated, quoted only when an item needs it.
+    return {k.strip().strip('"') for k in _first(cfg["different_settings_to_system"]).split(";")
+            if k.strip().strip('"')}
+
+
+def _known_base(cfg: dict) -> str | None:
+    """The process profile to compare against: the one the project names, else the
+    parent it inherits from, whichever resolves here (system or user preset)."""
+    for name in (cfg.get("print_settings_id"), _first(cfg.get("inherits_group")),
+                 _first(cfg.get("inherits"))):
+        if not name or not isinstance(name, str):
+            continue
+        try:
+            _profile_path("process", name)
+            return name
+        except SliceError:
+            continue
+    return None
+
+
+def _carriable(key: str, value, catalog: dict) -> str | None:
+    """The value to pass on for a maker's setting, None when it shouldn't travel."""
+    if key in NOT_CARRIED or not _is_intent(key, catalog):
+        return None
+    v = _norm(value)
+    if v is None:
+        return None
+    spec = catalog.get(key, {})
+    allowed = [a["value"] for a in spec.get("values") or []]
+    if allowed and v not in allowed:
+        return None  # e.g. another slicer's or an older Orca's value: the CLI rejects it
+    if not _in_range(v, spec):
+        return None  # e.g. -1 as "auto" from another slicer; Orca's CLI rejects it
+    return v
+
+
+def _differs(key: str, v: str, base: str, catalog: dict) -> bool:
+    ref = profile_value("process", base, key)
+    if ref is None:  # not set in the profile chain: Orca's default applies
+        ref = catalog.get(key, {}).get("default")
+    return _norm(ref) != v
+
+
+def project_kept_settings(path: Path) -> tuple[dict, str]:
+    """(settings, note): the print (process) settings a project .3mf's maker changed on
+    purpose, e.g. a MakerWorld maker turning supports on, to carry over to another
+    profile. Evidence, in order: the file's own different_settings_to_system list; else
+    a diff against the profile it names or inherits from; else nothing, with a note
+    saying why. A value is never carried just because its base is unknown here."""
+    cfg = _project_config(path)
+    if cfg is None:
+        return {}, ""
     try:
         from .settings import _settings
         catalog = _settings()
     except Exception:
         catalog = {}
-    base = cfg.get("print_settings_id") or ""
-    try:
-        _profile_path("process", base)
-        have_base = True
-    except SliceError:
-        have_base = False
+    changed = _changed_keys(cfg)
+    if changed:
+        kept = {k: _carriable(k, cfg[k], catalog) for k in changed if k in cfg}
+        return {k: v for k, v in kept.items() if v is not None}, ""
+    base = _known_base(cfg)
+    if base is None:
+        # An empty list under a named parent means "unchanged". Without a parent it is
+        # also what a custom root preset writes, so that case is unknown, not unchanged.
+        parent = _first(cfg.get("inherits_group")) or _first(cfg.get("inherits"))
+        return {}, "" if changed is not None and parent else _unknown_base_note(path, cfg)
+    if changed is not None:
+        return {}, ""
     out = {}
     for key, value in cfg.items():
-        if key in NOT_CARRIED:
-            continue
-        if not _is_intent(key, catalog):
-            continue
-        v = _norm(value)
-        allowed = [a["value"] for a in catalog.get(key, {}).get("values") or []]
-        if allowed and v not in allowed:
-            continue  # e.g. another slicer's or an older Orca's value: the CLI rejects it
-        if not _in_range(v, catalog.get(key, {})):
-            continue  # e.g. -1 as "auto" from another slicer; Orca's CLI rejects it
-        if have_base:
-            ref = profile_value("process", base, key)
-            if ref is None:  # not set in the profile chain: Orca's default applies
-                ref = catalog.get(key, {}).get("default")
-            if _norm(ref) == v:
-                continue
-        out[key] = v
-    return out
+        v = _carriable(key, value, catalog)
+        if v is not None and _differs(key, v, base, catalog):
+            out[key] = v
+    return out, ""
+
+
+def _unknown_base_note(path: Path, cfg: dict) -> str:
+    name = cfg.get("print_settings_id") or "an unnamed profile"
+    return (f"{Path(path).name} was saved with the process profile {name!r}, which isn't "
+            f"known here, and the file doesn't list what its maker changed from a system "
+            f"profile. None of its print settings (supports, walls, infill, layer height...) "
+            f"were applied: the chosen profile is used as is. Tell the user, and pass any "
+            f"they want as overrides.")
+
+
+def project_process_settings(path: Path) -> dict:
+    """The settings half of project_kept_settings."""
+    return project_kept_settings(path)[0]
 
 
 def _in_range(v: str, spec: dict) -> bool:
