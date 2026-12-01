@@ -18,7 +18,11 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 - Before `start_print`: call `camera_frame` and look. The bed must be empty and
   the right plate installed. Tell the user what you saw.
 - Say which printer, file, plate, filament and AMS slots you will use, plus the
-  estimated time and weight, and wait for "yes".
+  estimated time and weight, and wait for "yes". Read the `used` blocks back in
+  that message: from `slice`, the machine, nozzle, process, filaments and bed
+  type; from `start_print`, timelapse and the calibrations. Name anything whose
+  source is not "caller" as picked for them ("orca" = their saved choice in
+  OrcaSlicer, "default" = a fallback), and repeat any `orca_skipped` reason.
 - Never pass `accept_ams_warnings=true`, or pass a refused plan back as
   `ams_slots`, on your own: show the user the warnings first and get their OK.
   A wrong-printer or wrong-nozzle refusal has no override: re-slice.
@@ -32,8 +36,14 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 ## Slicing workflow
 
 1. `list_profiles` for machine / process / filament names (filter with
-   `contains`, e.g. "@BBL P2S"). Default: P2S 0.4 nozzle, 0.20mm Standard, Bambu
-   PLA Basic.
+   `contains`, e.g. "@BBL P2S"). Whatever you leave out of `slice` (machine,
+   process, filaments, bed_type) follows the user's own OrcaSlicer setup: the
+   printer selected there and the process, filament and plate last used with
+   it. Without a saved choice: P2S 0.4 nozzle, the machine's default process
+   and PLA, Supertack. Pass a value only when the user asked for it or the job
+   needs it (e.g. the filament that is actually loaded).
+   **Check the plate first** (see "Bed plate check"): bed type sets the bed
+   temperatures in the G-code, so a wrong one found later means a re-slice.
 2. Before slicing, read `printer_status` (AMS trays) and pass the loaded spool
    colours as `filament_colors`, so AMS matching picks the right slots.
 3. `slice(models=[absolute paths], ..., overrides={...})`. Only use setting keys
@@ -90,6 +100,27 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 
 ## The user's own presets
 
+## Bed plate check
+
+Before slicing, check the plate on the bed against the bed type the slice will
+use (the one you pass, else the user's last choice in Orca; `slice` reports it
+in `used.bed_type`).
+
+1. `chamber_light(on=true)`, then `camera_frame`.
+2. Answer one question only: does the bed look like that plate? Yes, no, or
+   can't tell.
+   - Supertack (`supertack`): a bright, saturated blue sheet. This is the one
+     case the camera shows reliably: blue means Supertack, any other colour
+     means not Supertack.
+   - Every other plate (`cool`, `textured_cool`, `engineering`, `smooth_pei`,
+     `textured_pei`, third-party and double-sided sheets): don't try to tell
+     them apart. They look alike on camera, so the answer is "can't tell"
+     unless the bed is clearly blue (then: no).
+3. The camera never decides. Yes: carry on and say so ("the bed looks like the
+   blue Supertack plate the slice uses"). No or can't tell (dark frame, colour
+   cast, bed covered, a look-alike plate): ask the user which plate is on the
+   bed, and slice with their answer as `bed_type`.
+
 `list_profiles` returns `system` and `custom`: the user's own filament and process
 presets from Orca (e.g. their tuned "OVERTURE PLA Basic @Bambu Lab P2S 0.4 nozzle"
 or "0.20mm Gridfinity Bins @BBL P2S"). When the user names a brand or a job that a
@@ -112,6 +143,11 @@ support_top_z_distance, support_interface_spacing.
 
 ## Printing and watching
 
+- Timelapse and the calibrations (bed leveling, flow, nozzle offset) default to
+  what the user last chose in Orca's Print dialog for this printer. Call
+  `start_print(file)` without `user_confirmed` first: nothing starts, and the
+  result's `used` block shows each option and its source. Tell the user, then
+  start. Pass `timelapse` or a calibration only when the user asked for it.
 - `start_print(file, user_confirmed=true)` re-uploads the file every time and
   maps AMS slots automatically. It returns `error: "not started, ..."` instead
   of printing when:

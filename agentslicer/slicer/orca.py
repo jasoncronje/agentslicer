@@ -164,6 +164,18 @@ def system_base(kind: str, name: str) -> str | None:
     return None
 
 
+def compatible(kind: str, name: str, machine: str) -> bool:
+    """Whether a process or filament profile can be used with a machine preset, as
+    Preset.cpp is_compatible_with_printer decides it from compatible_printers: an
+    empty list fits every printer (compatible_printers_condition is not evaluated
+    here); a user's machine preset also fits where the preset it inherits is listed."""
+    listed = profile_value(kind, name, "compatible_printers") or []
+    if not listed or machine in listed:
+        return True
+    return (is_user_preset("machine", machine)
+            and _load_profile("machine", machine).get("inherits") in listed)
+
+
 def filament_id(name: str) -> str:
     """Preset::filament_id as Orca loads it: a user preset that inherits takes its
     parent's id, whatever its own file says (PresetCollection::resolve_user_preset);

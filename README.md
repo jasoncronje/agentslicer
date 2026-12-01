@@ -69,9 +69,9 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | Tool | Does |
 |---|---|
 | `list_profiles` | Orca machine / process / filament profile names, system and your own (`custom`) |
-| `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value) |
-| `plate_layout` | Bed size and each part's footprint, plus a tight one-plate packing, to plan a plate |
-| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews. For a project 3MF also `model_wants` (the filaments, printer, nozzle and bed type it was made for) and `model_warnings` where the slice differs; refuses a model that prints in more filaments than it was given |
+| `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value; the profiles default as in `slice`) |
+| `plate_layout` | Bed size and each part's footprint, plus a tight one-plate packing, to plan a plate. The machine defaults as in `slice` and is named in the result |
+| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews. Machine, process, filament and bed type left out follow your OrcaSlicer setup (selected printer; process, filament and plate last used with it); the `used` block says what was used and whether it came from the caller, Orca or a default. For a project 3MF also `model_wants` (the filaments, printer, nozzle and bed type it was made for) and `model_warnings` where the slice differs; refuses a model that prints in more filaments than it was given |
 | `sliced_info` | Estimates for an existing `.gcode.3mf` |
 | `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |
@@ -80,7 +80,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `printer_status` | State, current step, temps, AMS trays, the print error code and each HMS message with its text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |
-| `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`) |
+| `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`). Timelapse and the calibrations default to your last choices in Orca's Print dialog; the `used` block names each one and its source |
 | `pause_print` / `resume_print` | Pause the running print / continue a paused one. Resume refuses unless `user_confirmed=true`; both refuse when the printer's state doesn't fit |
 | `stop_print` / `clear_error` | Cancel a print (cannot be resumed) / dismiss its error |
 | `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
@@ -89,6 +89,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 ## Notes (verified on P2S, Orca 2.5.3)
 
 - Custom presets are read from Orca's active user folder (`user/<preset_folder>` in Orca's data dir, as Orca loads them). Every tool that takes a profile name takes them. For slicing, the CLI resolves their `inherits` against Orca's installed system profiles, so `slice` passes `--datadir` (read only) when one is used. A custom filament that builds on an Orca preset gets that preset's filament id, as in Orca, so on the printer an AMS slot set to "OVERTURE PLA Basic" shows as Generic PLA, with the custom preset's type, colour and temperatures.
+- Your Orca choices are read from `OrcaSlicer.conf` (`agentslicer/slicer/orca_choices.py`): the selected printer from `presets.machine`; the process, slot 1 filament and plate last used with a printer from its `orca_presets` entry (bed type is the `BedType` enum's number, 6 = Supertack); the Print dialog options from the section named after the printer's model code (`N7` for the P2S). The `print` section is not used: Orca fills it with "1" itself and only its multi-printer send page reads it. An Orca choice is skipped, with the reason in `orca_skipped`, when the profile doesn't exist here or its `compatible_printers` doesn't list the machine.
 - The Orca CLI resolves profile `inherits` itself when given system profile files from a vendor tree with its manifest (`profiles/BBL.json` in the cache). It leaves `printer_model_id` blank, so `slice` patches it (P2S = N7).
 - The printer moves uploaded files to `/cache` after a print; `start_print` uploads every time.
 - Print options `auto_bed_leveling`, `extrude_cali_flag`, `nozzle_offset_cali` take 0/1/2 = off/on/auto (Orca `PrintOption::getValueInt`). Wire format reference: `agentslicer/bridge/fixtures/orca-project_file-p2s.json`.
