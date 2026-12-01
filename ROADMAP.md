@@ -88,6 +88,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 8. AMS filament management
 
+- **Status:** mostly built, merged 2026-11-30 (`362edec`): slicing with what is loaded (`slice(printer=...)`), a remaining-filament warning, `load_filament` / `unload_filament`, `ams_settings`, `ams_k_profile`, and library names in `set_ams_filament`. Verified on the P2S, read only: `slice(printer=...)` picked the 0.6 mm machine profile and the external TPU spool feeding the nozzle; `ams_settings` returned all five values; `ams_k_profile` answered with an empty list. Never sent to a printer: load, unload, changing a setting, selecting a K profile. Left: AMS drying (payload notes are in the task report: `ams_filament_drying` in Orca's `DevFilaSystemCtrl.cpp`), printers with more than one extruder, and the remaining-filament warning on a real low spool. Open choice: a tray set to a generic filament picks the system profile even when a user preset shares its filament id (the preset is listed under `also_matching`).
 - **Type:** feature (owner priority, in progress)
 - **Done:** `set_ams_filament` sets or clears what a slot or the external spool holds (commit `55b08f8`, released in 0.1.5), refusing RFID spools and busy printers.
 - **Still missing:**
