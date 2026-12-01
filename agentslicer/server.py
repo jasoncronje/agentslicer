@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ from agentslicer.slicer import settings as slicer_settings
 WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expanduser()
 HMS_HOST = "e.bambulab.com"  # AppConfig::get_hms_host (product environment)
 HMS_MAX_AGE = 7 * 86400
+LIST_STATUS_TIMEOUT = 6  # seconds per printer in list_printers(status=true)
 KEEP_SLICED = 50  # newest sliced files kept; nothing younger than a day is ever deleted
 
 mcp = MCPServer(
@@ -47,7 +49,10 @@ mcp = MCPServer(
         "If you are not sure what the camera shows, pause_print (resume_print continues it, "
         "with the user's OK); stop_print cannot be undone. "
         "Errors in status are explained: 'error_text' for the print error code, and a 'text' "
-        "on each entry of 'errors' (the printer's HMS messages); null means no text is known."
+        "on each entry of 'errors' (the printer's HMS messages); null means no text is known. "
+        "With several printers: list_printers(status=true) shows each one's state, nozzle and "
+        "loaded filaments; tell the user which one you will use, and pass `printer` to slice "
+        "and to every printer tool (each printer has its own monitor)."
     ),
 )
 
@@ -178,7 +183,7 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
           keep_model_settings: bool = True, arrange: str = "orca",
           placements: list[dict] | None = None, spacing: float = 3.0,
           arrange_rotations: bool = False,
-          keep_model_filaments: bool = False) -> list:
+          keep_model_filaments: bool = False, printer: str | None = None) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. machine, process, filaments: system or the user's own
@@ -188,9 +193,16 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     printer selected in OrcaSlicer, the process, filament (slot 1) and plate last used
     with it there; where Orca has none, or its process/filament doesn't exist here or
     isn't compatible with the machine, the machine's default profile and Supertack.
+    printer: the printer this job is for (name or serial, see list_printers). Without
+    `machine`, the machine profile is then the one for that printer's model and
+    installed nozzle (one status read of the printer), and process, filament and plate
+    follow what Orca saved for that profile. Pass it whenever there are several
+    printers. If the printer can't be reached or has no matching profile, the slice
+    still runs with the next choice and used.machine.printer_skipped says why.
     The result's `used` block names the machine, nozzle, process, filaments and
-    bed_type with each one's source: "caller", "orca" (the user's saved choice in
-    Orca) or "default" (orca_skipped says why Orca's choice wasn't used). Read `used`
+    bed_type with each one's source: "caller", "printer" (machine and nozzle only: the
+    actual printer), "orca" (the user's saved choice in Orca) or "default"
+    (orca_skipped says why Orca's choice wasn't used). Read `used`
     back to the user before printing; a wrong bed_type means wrong bed temperatures.
     overrides: Orca setting keys to values,
     e.g. {"sparse_infill_density": "25%", "wall_loops": "3", "enable_support": "1"};
@@ -229,7 +241,9 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     preview_image / plate_image). Always show both images to the user, e.g. as
     Markdown images with their absolute paths."""
     out, job = WORK / "sliced", orca.job_dir(WORK / "jobs")
-    used = orca_choices.resolve_slice(machine, process, filaments, bed_type)
+    used = orca_choices.resolve_slice(
+        machine, process, filaments, bed_type,
+        printer=_printer_machine(printer) if printer and not machine else None)
     machine, process, filaments, bed_type = (
         used[k]["value"] for k in ("machine", "process", "filaments", "bed_type"))
     kept, kept_notes = {}, []
@@ -498,6 +512,40 @@ def _machine_model(serial: str) -> str:
     return code
 
 
+def _printer_name(serial: str) -> str:
+    return next((p["name"] for p in orca_printers.printers() if p["serial"] == serial), serial)
+
+
+def _printer_machine(printer: str) -> dict:
+    """The machine profile for a connected printer's model and installed nozzle, for
+    orca_choices.resolve_machine. Reads the printer's report (one network call); a
+    printer that can't be reached is skipped with the reason, so the slice still runs.
+    A name that is no printer in Orca raises: that is the caller's mistake."""
+    pr = _printer(printer)
+    out = {"name": _printer_name(pr.serial), "machine": None, "skipped": None}
+    try:
+        nozzle = guards.printer_nozzle(pr.report())
+        out["machine"], out["skipped"] = orca_choices.printer_machine(
+            _machine_model(pr.serial), nozzle)
+    except Exception as e:
+        out["skipped"] = f"could not read the printer ({type(e).__name__}: {e})"
+    return out
+
+
+def _live(serial: str) -> dict:
+    """One printer's live state for list_printers; an unreachable printer is an entry
+    with reachable=false and the reason, never an exception."""
+    try:
+        s = summarize(_printer(serial).report(timeout=LIST_STATUS_TIMEOUT))
+    except Exception as e:
+        return {"reachable": False, "error": f"{type(e).__name__}: {e}"}
+    return {"reachable": True, "state": s.get("state"), "job": s.get("file"),
+            "progress_pct": s.get("progress_pct"),
+            "nozzle_diameter": (s.get("nozzle") or {}).get("diameter"),
+            "filaments": [{k: t.get(k) for k in ("ams", "slot", "type", "color")}
+                          for t in s.get("ams_trays") or []]}
+
+
 @mcp.tool(annotations=ACT)
 @_readable
 def set_ams_filament(filament: str | None = None, color: str | None = None,
@@ -555,10 +603,20 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
 
 @mcp.tool(annotations=READ)
 @_readable
-def list_printers() -> dict:
-    """Printers connected in OrcaSlicer (Device tab, LAN mode). Every printer tool takes
-    `printer` (name or serial); without it, the one selected in Orca is used."""
-    return {"printers": orca_printers.printers()}
+def list_printers(status: bool = False) -> dict:
+    """Printers connected in OrcaSlicer (Device tab, LAN mode): name, serial, ip, model
+    code and which one is selected in Orca. slice and every printer tool take `printer`
+    (name or serial); without it, the one selected in Orca is used.
+    status=true also asks each printer, one at a time (a few seconds each), and adds:
+    reachable, state (IDLE, RUNNING, PAUSE, FINISH, FAILED...), job, progress_pct,
+    nozzle_diameter and filaments (ams, slot, type, color per loaded tray). A printer
+    that doesn't answer has reachable=false and an `error`; the others are still
+    listed. Use it to pick the idle printer or the one with the right filament, and
+    tell the user which printer you will use."""
+    found = orca_printers.printers()
+    if status:
+        found = [{**p, **_live(p["serial"])} for p in found]
+    return {"printers": found}
 
 
 @mcp.tool(annotations=READ)
@@ -658,7 +716,7 @@ def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: b
         status["warnings"] = pre["warnings"]
     # Start the background watcher so frames and events are recorded from layer 1.
     try:
-        status["monitoring"] = start_monitoring(printer=printer)
+        status["monitoring"] = _start_monitor(pr)
     except Exception as e:
         status["monitoring"] = {"error": str(e)}
     status["watch"] = ("Nobody is looking at this print yet. Call check_progress after the first "
@@ -728,53 +786,86 @@ def clear_error(printer: str | None = None) -> dict:
     return _status(pr)
 
 
-_monitor: Monitor | None = None
+_monitors: dict[str, Monitor] = {}  # one background watcher per printer serial
+
+
+def _monitor_dir(name: str, serial: str) -> Path:
+    """A printer's own log folder: its name (plus the serial's tail, since two printers
+    can share a name), then one folder per start."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "printer"
+    return WORK / "monitor" / f"{slug}-{serial[-4:]}" / time.strftime("%Y%m%d-%H%M%S")
+
+
+def _start_monitor(pr: Printer, frame_every_layers: int = 10, frame_every_minutes: int = 5) -> dict:
+    name, running = _printer_name(pr.serial), _monitors.get(pr.serial)
+    if running and running.client:
+        return {"already_running": True, "printer": name, "last_seq": running.seq,
+                "log_dir": str(running.dir)}
+    mon = Monitor(pr, _monitor_dir(name, pr.serial), frame_every_layers, frame_every_minutes * 60)
+    mon.start()
+    _monitors[pr.serial] = mon
+    return {"started": True, "printer": name, "log_dir": str(mon.dir)}
+
+
+def _watching() -> list[str]:
+    return [_printer_name(serial) for serial in _monitors]
+
+
+def _monitor_of(printer: str | None) -> tuple[str, Monitor | None]:
+    """(printer name, its monitor or None), without contacting the printer."""
+    serial = orca_printers.connection(printer)[1]
+    return _printer_name(serial), _monitors.get(serial)
 
 
 @mcp.tool(annotations=ACT)
 @_readable
 def start_monitoring(frame_every_layers: int = 10, frame_every_minutes: int = 5, printer: str | None = None) -> dict:
-    """Start watching the printer in the background (one live connection). Logs state and
-    step changes, errors, every 10th layer, and saves camera frames every N layers / minutes
-    and when a print pauses, fails or finishes. Read it with monitor_events."""
-    global _monitor
-    if _monitor and _monitor.client:
-        return {"already_running": True, "last_seq": _monitor.seq}
-    _monitor = Monitor(_printer(printer), WORK / "monitor" / time.strftime("%Y%m%d-%H%M%S"),
-                       frame_every_layers, frame_every_minutes * 60)
-    _monitor.start()
-    return {"started": True, "log_dir": str(_monitor.dir)}
+    """Start watching a printer in the background (one live connection per printer; each
+    printer has its own monitor and log folder). Logs state and step changes, errors,
+    every 10th layer, and saves camera frames every N layers / minutes and when a print
+    pauses, fails or finishes. Read it with monitor_events(printer=...). start_print
+    starts it for the printer it prints on. already_running=true means this printer is
+    watched already (its settings are unchanged)."""
+    return _start_monitor(_printer(printer), frame_every_layers, frame_every_minutes)
 
 
 @mcp.tool(annotations=READ)
 @_readable
-def monitor_events(since_seq: int = 0) -> dict:
-    """Events since a sequence number, plus the live status. Poll with the returned
-    last_seq. Event kinds: state, step, layer, error, hms, frame, frame_failed,
-    disconnected. Look at 'frame' events' images to check the print visually.
-    The status and 'hms' events carry the error texts, as in printer_status."""
-    if not _monitor:
-        raise RuntimeError("monitoring is not running; call start_monitoring")
-    serial = _monitor.pr.serial
+def monitor_events(since_seq: int = 0, printer: str | None = None) -> dict:
+    """One printer's events since a sequence number, plus its live status. Poll with the
+    returned last_seq (sequence numbers are per printer). Event kinds: state, step,
+    layer, error, hms, frame, frame_failed, disconnected. Look at 'frame' events'
+    images to check the print visually.
+    The status and 'hms' events carry the error texts, as in printer_status.
+    printer: default the one selected in Orca; when that printer has no monitor the
+    error names the printers that are being watched."""
+    name, mon = _monitor_of(printer)
+    if not mon:
+        watching = ", ".join(_watching())
+        raise RuntimeError(f"{name} is not being monitored; call start_monitoring. "
+                           + (f"Watching: {watching} (pass printer=...)" if watching
+                              else "No printer is being watched"))
+    serial = mon.pr.serial
     events = [{**e, "hms": _with_text(e["hms"], serial)} if e["event"] == "hms" else e
-              for e in _monitor.since(since_seq)]
-    status = _monitor.snapshot()
+              for e in mon.since(since_seq)]
+    status = mon.snapshot()
     if status:
         _explain(status, serial)
-    return {"connected": _monitor.connected, "status": status, "events": events,
+    return {"printer": name, "connected": mon.connected, "status": status, "events": events,
             "last_seq": events[-1]["seq"] if events else since_seq}
 
 
 @mcp.tool(annotations=ACT)
 @_readable
-def stop_monitoring() -> dict:
-    """Stop the background monitor."""
-    global _monitor
-    if not _monitor:
-        return {"running": False}
-    _monitor.stop()
-    d, _monitor = str(_monitor.dir), None
-    return {"stopped": True, "log_dir": d}
+def stop_monitoring(printer: str | None = None) -> dict:
+    """Stop one printer's background monitor (default: the printer selected in Orca).
+    Other printers' monitors keep running; `watching` lists them."""
+    name, mon = _monitor_of(printer)
+    if not mon:
+        return {"running": False, "printer": name, "watching": _watching()}
+    mon.stop()
+    del _monitors[mon.pr.serial]
+    return {"stopped": True, "printer": name, "log_dir": str(mon.dir), "watching": _watching()}
 
 
 def _camera_image(pr: Printer) -> Image:

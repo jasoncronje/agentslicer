@@ -37,7 +37,7 @@ The workflow and safety rules for agents live in [`skills/agentslicer/SKILL.md`]
 ## How it uses Orca
 
 - **Profiles:** read from the preset caches Orca ships and updates (`<vendor>.opc`), so slicing works offline and matches the app exactly.
-- **Printers:** read from Orca's config (`OrcaSlicer.conf` → `local_machines`): name, IP, serial and access code of every LAN printer you connected. With several printers, tools take `printer` (name or serial); the default is the one selected in Orca.
+- **Printers:** read from Orca's config (`OrcaSlicer.conf` → `local_machines`): name, IP, serial and access code of every LAN printer you connected. With several printers, `slice` and every printer tool take `printer` (name or serial); the default is the one selected in Orca. `list_printers(status=true)` shows each one's state, nozzle and loaded filaments, and each printer has its own background monitor.
 - **Settings catalogue** (`find_settings`): setting labels, ranges and the tab layout exist only in Orca's source, so three source files are downloaded once per Orca version.
 - Everything derived is cached in `~/.cache/agentslicer/` and rebuilt automatically when Orca or its profiles update. `uvx --from agentslicer python -m agentslicer.slicer.sync` shows the status.
 
@@ -71,19 +71,20 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `list_profiles` | Orca machine / process / filament profile names, system and your own (`custom`) |
 | `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value; the profiles default as in `slice`) |
 | `plate_layout` | Bed size and each part's footprint, plus a tight one-plate packing, to plan a plate. The machine defaults as in `slice` and is named in the result |
-| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews. Machine, process, filament and bed type left out follow your OrcaSlicer setup (selected printer; process, filament and plate last used with it); the `used` block says what was used and whether it came from the caller, Orca or a default. For a project 3MF also `model_wants` (the filaments, printer, nozzle and bed type it was made for) and `model_warnings` where the slice differs; refuses a model that prints in more filaments than it was given |
+| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews. Machine, process, filament and bed type left out follow your OrcaSlicer setup (selected printer; process, filament and plate last used with it); with `printer`, the machine profile is the one for that printer's model and installed nozzle; the `used` block says what was used and whether it came from the caller, the printer, Orca or a default. For a project 3MF also `model_wants` (the filaments, printer, nozzle and bed type it was made for) and `model_warnings` where the slice differs; refuses a model that prints in more filaments than it was given |
 | `sliced_info` | Estimates for an existing `.gcode.3mf` |
 | `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |
 | `plan_ams_mapping` | Which AMS slot each filament prints from (Orca's own matching), with warnings |
 | `set_ams_filament` | Set what an AMS slot or the external spool holds (system or custom filament profile + colour), like Orca's slot editor; RFID spools are read-only |
+| `list_printers` | Printers connected in Orca; `status=true` adds each one's live state, job, nozzle size and loaded filaments (an offline printer is listed as not reachable) |
 | `printer_status` | State, current step, temps, AMS trays, the print error code and each HMS message with its text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |
 | `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`). Timelapse and the calibrations default to your last choices in Orca's Print dialog; the `used` block names each one and its source |
 | `pause_print` / `resume_print` | Pause the running print / continue a paused one. Resume refuses unless `user_confirmed=true`; both refuse when the printer's state doesn't fit |
 | `stop_print` / `clear_error` | Cancel a print (cannot be resumed) / dismiss its error |
-| `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
+| `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher, one per printer (`printer`): state/step/layer/error events, camera frames every N layers, on pause, fail and finish. Logs are in a folder per printer |
 | `check_progress` | Camera frame next to a render of what should be printed by the current layer; the frame alone when the printer is running another job or hasn't reached layer 1 |
 
 ## Notes (verified on P2S, Orca 2.5.3)

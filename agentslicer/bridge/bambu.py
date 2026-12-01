@@ -79,10 +79,10 @@ class Printer:
             raise TimeoutError(f"no matching report in {timeout}s")
         return result or None
 
-    def report(self) -> dict:
+    def report(self, timeout: float = 15) -> dict:
         return self.request(
             {"pushing": {"sequence_id": "0", "command": "pushall"}},
-            wait_for=lambda d: len(d.get("print", {})) > 20,
+            wait_for=lambda d: len(d.get("print", {})) > 20, timeout=timeout,
         )
 
     def light(self, on: bool) -> dict:

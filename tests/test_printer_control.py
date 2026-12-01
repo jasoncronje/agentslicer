@@ -113,7 +113,8 @@ def test_monitor_events_explain_status_and_hms_events(monkeypatch):
             return bambu.summarize({"print": {"gcode_state": "RUNNING", "hms": [AMS_RUNOUT]}})
 
     monitor = FakeMonitor()
-    monkeypatch.setattr(server, "_monitor", monitor)
+    monkeypatch.setattr(server, "_monitors", {monitor.pr.serial: monitor})
+    monkeypatch.setattr(server, "_monitor_of", lambda printer: ("P2S", monitor))
     monkeypatch.setattr(server, "_hms_data", lambda model: TABLE)
     out = server.monitor_events()
     assert out["status"]["errors"][0]["text"] == AMS_RUNOUT_TEXT

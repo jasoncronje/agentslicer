@@ -118,7 +118,8 @@ def print_options(cfg: dict | None, model: str | None) -> dict:
     return out
 
 
-# ---- choosing: the caller's value, else Orca's when valid, else the default ----
+# ---- choosing: the caller's value, else the actual printer's (machine only), else
+# Orca's when valid, else the default ----
 
 def _unusable(kind: str, name: str, machine_name: str | None = None) -> str | None:
     """Why a saved profile can't be used for this slice, None when it can."""
@@ -164,23 +165,45 @@ def _nozzle(machine_name: str) -> str | None:
     return str(v) if v not in (None, "", []) else None
 
 
-def resolve_machine(caller: str | None = None, cfg: dict | None = None) -> dict:
-    """{"value", "source"} for the printer preset."""
+def printer_machine(model: str | None, nozzle) -> tuple[str | None, str | None]:
+    """(machine preset, None) for a printer's model name and installed nozzle, as Orca
+    names them ("Bambu Lab P2S 0.4 nozzle"); (None, why) when there is no such preset."""
+    try:
+        size = float(nozzle)
+    except (TypeError, ValueError):
+        return None, "the printer did not report its nozzle size"
+    if not model:
+        return None, "Orca has no model saved for this printer"
+    name = f"{model} {size:g} nozzle"
+    why = _unusable("machine", name)
+    return (None, f"no machine profile {name!r}: {why}") if why else (name, None)
+
+
+def resolve_machine(caller: str | None = None, cfg: dict | None = None,
+                    printer: dict | None = None) -> dict:
+    """{"value", "source"} for the printer preset. printer: the actual printer the job
+    is for, {"name", "machine", "skipped"} (machine from printer_machine, or None with
+    the reason in skipped). It ranks after the caller and before Orca's saved choice."""
     cfg = load() if cfg is None else cfg
+    if caller is None and printer and printer.get("machine"):
+        return {"value": printer["machine"], "source": "printer", "printer": printer.get("name")}
     saved = machine(cfg)
-    return _choose(caller, saved, MACHINE, saved and _unusable("machine", saved))
+    out = _choose(caller, saved, MACHINE, saved and _unusable("machine", saved))
+    if caller is None and printer:
+        out["printer_skipped"] = f"{printer.get('name')}: {printer.get('skipped')}"
+    return out
 
 
 def resolve_slice(machine_name: str | None = None, process_name: str | None = None,
                   filament_names: list[str] | None = None, bed: str | None = None,
-                  cfg: dict | None = None) -> dict:
+                  cfg: dict | None = None, printer: dict | None = None) -> dict:
     """What a slice uses and where each value came from: the `used` block. Orca's
     saved process and filament are the ones for the chosen printer preset, and are
     skipped (with the reason in orca_skipped) when missing here or not compatible
     with it. Only slot 1's filament is taken from Orca: its other slots belong to
-    the project that was open, not to this model."""
+    the project that was open, not to this model. printer: see resolve_machine."""
     cfg = load() if cfg is None else cfg
-    m = resolve_machine(machine_name, cfg)
+    m = resolve_machine(machine_name, cfg, printer)
     name = m["value"]
     p_saved = process(cfg, name)
     f_saved = (filaments(cfg, name) or [None])[0]

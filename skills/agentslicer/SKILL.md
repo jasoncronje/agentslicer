@@ -21,8 +21,9 @@ the user must connect it in Orca's Device tab (LAN mode) first.
   estimated time and weight, and wait for "yes". Read the `used` blocks back in
   that message: from `slice`, the machine, nozzle, process, filaments and bed
   type; from `start_print`, timelapse and the calibrations. Name anything whose
-  source is not "caller" as picked for them ("orca" = their saved choice in
-  OrcaSlicer, "default" = a fallback), and repeat any `orca_skipped` reason.
+  source is not "caller" as picked for them ("printer" = read from the actual
+  printer, "orca" = their saved choice in OrcaSlicer, "default" = a fallback),
+  and repeat any `orca_skipped` or `printer_skipped` reason.
 - Never pass `accept_ams_warnings=true`, or pass a refused plan back as
   `ams_slots`, on your own: show the user the warnings first and get their OK.
   A wrong-printer or wrong-nozzle refusal has no override: re-slice.
@@ -32,6 +33,29 @@ the user must connect it in Orca's Device tab (LAN mode) first.
   which cannot be undone. Say what you saw either way.
 - `resume_print` only with the user's OK for this paused print
   (`user_confirmed=true`), after they have seen why it was paused.
+
+## Several printers
+
+`list_printers` shows the printers connected in Orca and which one is selected
+there; that one is the default for every tool. With more than one:
+
+- Call `list_printers(status=true)` to see each printer's state, current job,
+  nozzle size and loaded filaments (type and colour per tray). A printer with
+  `reachable: false` is off or offline; the others are still listed. Pick the
+  idle one with the right filament, or ask the user.
+- Say which printer you will use, by name, before slicing and again before
+  printing.
+- Pass that `printer` to `slice` (the machine profile then matches its model and
+  installed nozzle; `used.machine.source` is "printer") and to every printer
+  tool: `printer_status`, `camera_frame`, `plan_ams_mapping`, `start_print`,
+  `check_progress`, `pause_print`, `stop_print`, `monitor_events`... Leaving it
+  out anywhere means the printer selected in Orca, which may be another one.
+- If `used.machine.printer_skipped` is set, the printer could not be read and the
+  machine came from Orca or a default: tell the user, and check it is the right
+  model and nozzle before printing (`start_print` refuses a mismatch).
+- Each printer has its own monitor. `start_print` starts the one for the printer
+  it printed on; `monitor_events(printer=...)` reads one printer's events, and
+  its sequence numbers are per printer.
 
 ## Slicing workflow
 
@@ -175,8 +199,9 @@ support_top_z_distance, support_interface_spacing.
 - If you can't keep checking (your turn is ending, no scheduling), say so
   plainly: "No one is watching this print except the printer's own spaghetti
   detector." Never imply you are watching when you aren't.
-- `monitor_events(since_seq)` lists state/step/layer changes, errors and
-  saved camera frames since you last looked.
+- `monitor_events(since_seq, printer)` lists one printer's state/step/layer
+  changes, errors and saved camera frames since you last looked. If that
+  printer has no monitor, the error names the printers that are being watched.
 - `check_progress` returns the live camera frame next to a render of what the
   print should look like at the current layer, from the same viewpoint: compare
   them to spot failures. Pass the file the print was started from. If the
