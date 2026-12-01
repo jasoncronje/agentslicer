@@ -115,10 +115,18 @@ def printer_trays(report: dict) -> list[dict]:
             slot = int(t.get("id", 0))
             index = ams_id + slot if ams_id >= AMS_HT_FIRST_ID else ams_id * 4 + slot
             trays.append(_tray(t, index, ams_id, slot, to_orca))
-    ext = p.get("vt_tray") or {}
+    ext = external_tray(p)
     if ext.get("tray_type"):
         trays.append(_tray(ext, int(ext.get("id", VIRTUAL_MAIN)), VIRTUAL_MAIN, 0, to_orca, external=True))
     return trays
+
+
+def external_tray(p: dict) -> dict:
+    """The external spool: older firmware reports it as vt_tray, the P2S and newer as
+    vir_slot (Orca DevFilaSystemParser reads both); 255 is the main extruder's."""
+    if p.get("vt_tray"):
+        return p["vt_tray"]
+    return next((t for t in p.get("vir_slot") or [] if str(t.get("id")) == str(VIRTUAL_MAIN)), {})
 
 
 def _tray(t, index, ams_id, slot, to_orca, external=False) -> dict:
@@ -236,3 +244,55 @@ def plan(path: Path, report: dict, plate: int = 1) -> dict:
             "loaded": [{"tray": "external" if t["external"] else f"AMS {t['ams_id'] + 1} slot {t['slot_id'] + 1}",
                         "type": t["type"], "color": t["color"][:6], "name": t["name"],
                         "remain_pct": t["remain_pct"]} for t in trays]}
+
+
+# ---- Setting what a slot holds (Orca AMSMaterialsSetting::on_select_ok) ----
+
+VIRTUAL_DEPUTY = 254
+
+
+def find_tray(report: dict, slot: int | None, external: bool) -> tuple[int, int, dict]:
+    """(ams_id, slot_id, tray report) for a tray index (AMS 1 slot 1 = 0) or the external spool."""
+    p = report.get("print", report)
+    if external:
+        return VIRTUAL_MAIN, 0, external_tray(p)
+    if slot is None:
+        raise ValueError("give slot (AMS 1 slot 1 = 0) or external_spool=true")
+    for unit in (p.get("ams") or {}).get("ams", []) or []:
+        ams_id = int(unit.get("id", 0))
+        for t in unit.get("tray", []) or []:
+            s = int(t.get("id", 0))
+            if (ams_id + s if ams_id >= AMS_HT_FIRST_ID else ams_id * 4 + s) == slot:
+                return ams_id, s, t
+    raise ValueError(f"no AMS slot {slot} on this printer")
+
+
+def is_rfid(tray: dict) -> bool:
+    """DevFilaSystem::IsBBL_Filament: a Bambu spool read by RFID (Orca won't edit it)."""
+    return any(c != "0" for c in tray.get("tag_uid") or "")
+
+
+def tray_color(color: str) -> str:
+    """'#RRGGBB' / 'RRGGBB' / 'RRGGBBAA' -> 'RRGGBBAA' as the printer stores it."""
+    h = (color or "").strip().lstrip("#").upper()
+    if len(h) == 6:
+        h += "FF"
+    if not re.fullmatch(r"[0-9A-F]{8}", h):
+        raise ValueError(f"colour {color!r}: use hex like #1A1A1A")
+    return h
+
+
+def filament_setting(ams_id: int, slot_id: int, preset: dict | None, color: str) -> dict:
+    """MachineObject::command_ams_filament_settings. preset None clears the slot, as
+    Orca's Reset button does. preset: bambu_id, setting_id, type, temp_min, temp_max."""
+    tray_id = VIRTUAL_DEPUTY if ams_id in (VIRTUAL_MAIN, VIRTUAL_DEPUTY) else slot_id
+    if preset is None:
+        preset = {"bambu_id": "", "setting_id": "", "type": "", "temp_min": 0, "temp_max": 0}
+        color = color or "FFFFFF00"
+    return {"print": {
+        "command": "ams_filament_setting", "sequence_id": "0",
+        "ams_id": ams_id, "slot_id": slot_id, "tray_id": tray_id,
+        # Orca sends its own id; its BBL agent rewrites tray_info_idx to Bambu's id.
+        "tray_info_idx": preset["bambu_id"], "setting_id": preset["setting_id"],
+        "tray_color": color, "nozzle_temp_min": int(preset["temp_min"]),
+        "nozzle_temp_max": int(preset["temp_max"]), "tray_type": preset["type"]}}

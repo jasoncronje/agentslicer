@@ -61,6 +61,10 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    overrides and slice again rather than printing a known-bad slice.
 8. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%) with the user.
+   If the user says a slot holds something else than the printer reports (a new
+   spool, wrong colour), fix it with `set_ams_filament(slot, filament, color)`
+   (slot 0 = AMS 1 slot 1; `external_spool=true` for the external spool), then
+   plan again. Only change slots the user told you about.
 
 ## Finding settings
 

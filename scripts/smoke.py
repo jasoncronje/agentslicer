@@ -30,6 +30,16 @@ with tempfile.TemporaryDirectory() as tmp:
     print("ams:", p["ams_mapping"], p["warnings"])
     assert p["ok"] and p["ams_mapping"] == [0], p
 
+    # Setting a slot: Orca's ams_filament_setting payload; P2S reports the external spool as vir_slot
+    vir = {"print": {"vir_slot": [{"id": "255", "tray_type": "TPU", "tag_uid": "0000000000000000"}]}}
+    assert ams.find_tray(vir, None, True)[2]["tray_type"] == "TPU"
+    assert [t["type"] for t in ams.printer_trays(vir)] == ["TPU"]
+    pay = ams.filament_setting(0, 3, {"bambu_id": "GFG99", "setting_id": "GFSG99", "type": "PETG",
+                                      "temp_min": 220, "temp_max": 270}, ams.tray_color("#161616"))["print"]
+    assert (pay["tray_id"], pay["tray_color"], pay["tray_info_idx"]) == (3, "161616FF", "GFG99"), pay
+    assert ams.filament_setting(255, 0, None, "")["print"]["tray_id"] == 254
+    assert ams.is_rfid({"tag_uid": "A1B2"}) and not ams.is_rfid({"tag_uid": "0000"})
+
     # Orca's own support check: a 15 mm cantilever with support off must warn
     t = orca.slice_models([ROOT / "test/cantilever_t.stl"], Path(tmp), "Bambu Lab P2S 0.4 nozzle",
                           "0.20mm Standard @BBL P2S", ["Bambu PLA Basic @BBL P2S"], "supertack")

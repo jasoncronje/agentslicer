@@ -356,6 +356,91 @@ def plan_ams_mapping(file: str, plate: int = 1, printer: str | None = None) -> d
     return amsmap.plan(Path(file), _printer(printer).report(), plate)
 
 
+def _filament_preset(name: str, model: str, nozzle: float | None) -> dict:
+    """An Orca filament profile by name. Without '@', the variant for this printer and nozzle."""
+    names = orca.list_profiles("filament", name)
+    if "@" not in name:  # prefer this printer's variant over a generic base profile
+        short = (model or "").removeprefix("Bambu Lab ").strip()
+        d = f"{nozzle:g}" if nozzle else "0.4"
+        want = ([f"{name} @BBL {short}", f"{name} @BBL {short} 0.4 nozzle"] if d == "0.4"
+                else [f"{name} @BBL {short} {d} nozzle"]) + [name]
+        hit = next((n for n in want if n in names), None)
+        if not hit:
+            near = [n for n in names if f"@BBL {short}" in n][:8] or names[:8]
+            raise ValueError(f"no filament profile {name!r} for {model}"
+                             + (f"; close: {', '.join(near)}" if near else " (use list_profiles kind=filament)"))
+        name = hit
+    get = lambda k: orca.profile_value("filament", name, k)
+    first = lambda v: v[0] if isinstance(v, list) else v
+    orca_id = get("filament_id") or ""
+    bambu = {o: b for b, o in amsmap._bambu_to_orca().items()}.get(orca_id, orca_id)
+    return {"profile": name, "bambu_id": bambu, "setting_id": get("setting_id") or "",
+            "type": first(get("filament_type")) or "", "temp_min": int(first(get("nozzle_temperature_range_low")) or 0),
+            "temp_max": int(first(get("nozzle_temperature_range_high")) or 0),
+            "color": first(get("default_filament_colour")) or ""}
+
+
+def _machine_model(serial: str) -> str:
+    code = next((p["model"] for p in orca_printers.printers() if p["serial"] == serial), "")
+    for entry in orca._manifest().get("machine_model_list", []):
+        try:
+            data = json.loads((orca._profiles() / orca.VENDOR / entry["sub_path"]).read_text(encoding="utf-8"))
+        except (OSError, KeyError, ValueError):
+            continue
+        if data.get("model_id") == code:
+            return data.get("name", "")
+    return code
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def set_ams_filament(filament: str | None = None, color: str | None = None,
+                     slot: int | None = None, external_spool: bool = False,
+                     clear: bool = False, printer: str | None = None) -> dict:
+    """Tell the printer what is loaded in an AMS slot or the external spool, like editing
+    a slot in Orca's Device tab. Doesn't heat or move anything. Use it when the user
+    loads a new spool; check printer_status first to see what each slot holds.
+
+    slot: tray index, AMS 1 slot 1 = 0 (same as start_print's ams_slots).
+    filament: an Orca filament profile, e.g. "Bambu PETG HF" or "Generic PLA" (the
+    variant for this printer is picked; see list_profiles kind=filament).
+    color: hex like "#1A1A1A". clear=true empties the slot's info.
+    Bambu spools with an RFID tag are read from the tag and can't be changed (as in Orca).
+    Refused while printing."""
+    pr = _printer(printer)
+    report = pr.report()
+    p = report["print"]
+    if p.get("gcode_state") in ("RUNNING", "PAUSE", "PREPARE", "SLICING"):
+        raise RuntimeError(f"printer is busy ({p.get('gcode_state')}): set filament after the print")
+    ams_id, slot_id, tray = amsmap.find_tray(report, slot, external_spool)
+    where = "external spool" if external_spool else f"AMS {ams_id + 1} slot {slot_id + 1}"
+    if amsmap.is_rfid(tray):
+        raise RuntimeError(f"{where} holds a Bambu RFID spool ({tray.get('tray_type')}); "
+                           "the printer reads it from the tag and won't take changes")
+    if clear:
+        preset, col = None, ""
+    else:
+        if not filament:
+            raise ValueError("give filament (an Orca filament profile) or clear=true")
+        preset = _filament_preset(filament, _machine_model(pr.serial), p.get("nozzle_diameter") and float(p["nozzle_diameter"]))
+        col = amsmap.tray_color(color or tray.get("tray_color") or preset["color"] or "#FFFFFF")
+    pr.set_tray(amsmap.filament_setting(ams_id, slot_id, preset, col))
+    now = {}
+    for _ in range(5):  # the report can lag the command by a second or two
+        time.sleep(1.5)
+        _, _, now = amsmap.find_tray(pr.report(), slot, external_spool)
+        if clear or (now.get("tray_info_idx") == preset["bambu_id"] and now.get("tray_color") == col):
+            break
+    out = {"tray": where, "now": {"type": now.get("tray_type"), "color": now.get("tray_color"),
+                                  "filament_id": now.get("tray_info_idx"),
+                                  "nozzle_temp": [now.get("nozzle_temp_min"), now.get("nozzle_temp_max")]}}
+    if preset:
+        out["profile"] = preset["profile"]
+        if now.get("tray_info_idx") != preset["bambu_id"] or now.get("tray_color") != col:
+            out["warning"] = "the printer hasn't reported the change yet; check printer_status"
+    return out
+
+
 @mcp.tool(annotations=READ)
 @_readable
 def list_printers() -> dict:

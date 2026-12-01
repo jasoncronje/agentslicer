@@ -75,6 +75,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |
 | `plan_ams_mapping` | Which AMS slot each filament prints from (Orca's own matching), with warnings |
+| `set_ams_filament` | Set what an AMS slot or the external spool holds (filament profile + colour), like Orca's slot editor; RFID spools are read-only |
 | `printer_status` | State, current step, temps, AMS trays, error code + text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |

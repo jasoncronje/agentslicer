@@ -145,6 +145,18 @@ class Printer:
                                  "err": f"{err:08X}"}})
         return {"cleared": f"{err:08X}", **summarize(self.report())}
 
+    def set_tray(self, payload: dict) -> dict:
+        """Send an ams_filament_setting (see ams.filament_setting) and wait for the echo."""
+        try:
+            ack = self.request(payload, timeout=10, wait_for=lambda d:
+                               d.get("print", {}).get("command") == "ams_filament_setting")
+        except TimeoutError:
+            ack = None  # some firmware doesn't echo; the caller checks the next report
+        echo = (ack or {}).get("print", {})
+        if echo.get("result") not in (None, "success", "SUCCESS"):
+            raise RuntimeError(f"printer refused: {echo.get('result')} {echo.get('reason', '')}".strip())
+        return echo
+
     def gcode(self, lines: str) -> None:
         """Send raw G-code (Orca MachineObject::publish_gcode). Moves the printer."""
         if not lines.endswith("\n"):
@@ -310,6 +322,11 @@ def summarize(report: dict) -> dict:
                     "type": t.get("tray_type"), "color": t.get("tray_color"),
                     "remain_pct": None if t.get("remain", -1) < 0 else t.get("remain"),
                 })
+    from agentslicer.bridge.ams import external_tray
+    ext = external_tray(p)
+    if ext.get("tray_type"):
+        trays.append({"ams": "external", "slot": None, "type": ext.get("tray_type"),
+                      "color": ext.get("tray_color"), "remain_pct": None})
     lights = p.get("lights_report", [])
     return {
         "state": p.get("gcode_state"),
