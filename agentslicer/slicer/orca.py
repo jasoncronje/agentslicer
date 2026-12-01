@@ -242,6 +242,46 @@ def filament_id(name: str) -> str:
     return ""
 
 
+@functools.lru_cache(maxsize=2)
+def _system_filament_ids(root: Path) -> dict[str, list[str]]:
+    """filament_id -> the system and library filament profiles that carry it. Every
+    file is read once and the inherits chains followed in memory: going through
+    filament_id() per profile takes most of a minute."""
+    raw = {}
+    for name, path in _system_paths("filament").items():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        raw[name] = (data.get("filament_id"), data.get("inherits"))
+    out: dict[str, list[str]] = {}
+    for name in list_profiles("filament", user=False) + library_filaments():
+        fid, parent, seen = None, name, set()
+        while parent in raw and parent not in seen and not fid:
+            seen.add(parent)
+            fid, parent = raw[parent]
+        if fid:
+            out.setdefault(fid, []).append(name)
+    return out
+
+
+def filaments_with_id(fid: str) -> list[str]:
+    """Filament profiles whose Orca filament_id is `fid` (what an AMS slot holds, see
+    bridge/ams.py): system and library profiles first, then the user's own, which take
+    their parent's id."""
+    if not fid:
+        return []
+    mine = []
+    for name in user_custom("filament"):
+        try:
+            if filament_id(name) == fid:
+                mine.append(name)
+        except (SliceError, OSError, ValueError):
+            continue
+    system = _system_filament_ids(_profiles()).get(fid, [])
+    return system + [n for n in mine if n not in system]
+
+
 def user_setting_id(kind: str, name: str) -> str:
     """The cloud setting id Orca keeps for a user preset in its .info file."""
     path = user_presets(kind).get(name)
