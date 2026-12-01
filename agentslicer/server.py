@@ -105,11 +105,15 @@ def _status(pr: Printer) -> dict:
 
 @mcp.tool(annotations=READ)
 @_readable
-def list_profiles(kind: str, contains: str = "P2S") -> list[str]:
-    """List OrcaSlicer system profiles. kind: machine | process | filament.
+def list_profiles(kind: str, contains: str = "P2S") -> dict:
+    """List OrcaSlicer profiles. kind: machine | process | filament.
     `contains` filters by substring, e.g. "@BBL P2S" for P2S process/filament profiles
-    (names without a nozzle suffix are for the 0.4 mm nozzle)."""
-    return orca.list_profiles(kind, contains)
+    (names without a nozzle suffix are for the 0.4 mm nozzle).
+    `custom` are the user's own presets from Orca (matched on their name or the system
+    preset they build on); prefer one when it fits the user's filament or job. Every
+    tool that takes a profile name takes these too."""
+    return {"system": orca.list_profiles(kind, contains, user=False),
+            "custom": orca.user_custom(kind, contains)}
 
 
 @mcp.tool(annotations=READ)
@@ -153,8 +157,9 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
           arrange_rotations: bool = False) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
-    models: absolute paths. filaments: one profile per filament slot, default
-    ["Bambu PLA Basic @BBL P2S"]. bed_type: supertack | cool | textured_cool |
+    models: absolute paths. machine, process, filaments: system or the user's own
+    (custom) Orca presets, see list_profiles. filaments: one profile per filament slot,
+    default ["Bambu PLA Basic @BBL P2S"]. bed_type: supertack | cool | textured_cool |
     engineering | smooth_pei | textured_pei. overrides: Orca setting keys to values,
     e.g. {"sparse_infill_density": "25%", "wall_loops": "3", "enable_support": "1"};
     find_settings lists every key with its allowed values. An unknown key fails the slice.
@@ -356,28 +361,57 @@ def plan_ams_mapping(file: str, plate: int = 1, printer: str | None = None) -> d
     return amsmap.plan(Path(file), _printer(printer).report(), plate)
 
 
-def _filament_preset(name: str, model: str, nozzle: float | None) -> dict:
-    """An Orca filament profile by name. Without '@', the variant for this printer and nozzle."""
-    names = orca.list_profiles("filament", name)
-    if "@" not in name:  # prefer this printer's variant over a generic base profile
-        short = (model or "").removeprefix("Bambu Lab ").strip()
-        d = f"{nozzle:g}" if nozzle else "0.4"
-        want = ([f"{name} @BBL {short}", f"{name} @BBL {short} 0.4 nozzle"] if d == "0.4"
-                else [f"{name} @BBL {short} {d} nozzle"]) + [name]
-        hit = next((n for n in want if n in names), None)
-        if not hit:
-            near = [n for n in names if f"@BBL {short}" in n][:8] or names[:8]
-            raise ValueError(f"no filament profile {name!r} for {model}"
-                             + (f"; close: {', '.join(near)}" if near else " (use list_profiles kind=filament)"))
-        name = hit
+def _compatible(name: str, machine: str) -> bool | None:
+    """True if the profile names this machine preset, None if it lists none (generic)."""
+    cp = orca.profile_value("filament", name, "compatible_printers") or []
+    if not cp:
+        return None
+    return machine in cp
+
+
+def _filament_preset(name: str, model: str, nozzle: float | None, fun: str = "") -> dict:
+    """An Orca filament profile (system or the user's own) by name; a name without its
+    '@...' suffix picks the variant made for this printer and nozzle."""
+    machine = f"{model} {nozzle or 0.4:g} nozzle" if model else ""
+    every = orca.list_profiles("filament", "")
+    if name not in every or (machine and _compatible(name, machine) is False):
+        stem = name.lower()
+        cands = [n for n in every if n.lower() == stem or n.lower().startswith(stem + " @")]
+        fits = [n for n in cands if not machine or _compatible(n, machine)]
+        generic = [n for n in cands if _compatible(n, machine) is None]
+        # The user's own preset first: it is the one they tuned for this spool.
+        pick = sorted(fits, key=lambda n: not orca.is_user_preset("filament", n)) or generic
+        if not pick:
+            near = [n for n in every if stem.split()[0] in n.lower() and _compatible(n, machine)][:10]
+            raise ValueError(f"no filament profile {name!r} for {machine or 'this printer'}"
+                             + (f"; close: {', '.join(near)}" if near else "; see list_profiles kind=filament"))
+        name = pick[0]
     get = lambda k: orca.profile_value("filament", name, k)
     first = lambda v: v[0] if isinstance(v, list) else v
-    orca_id = get("filament_id") or ""
-    bambu = {o: b for b, o in amsmap._bambu_to_orca().items()}.get(orca_id, orca_id)
-    return {"profile": name, "bambu_id": bambu, "setting_id": get("setting_id") or "",
-            "type": first(get("filament_type")) or "", "temp_min": int(first(get("nozzle_temperature_range_low")) or 0),
+    custom = orca.is_user_preset("filament", name)
+    base = orca.system_base("filament", name)
+    if custom and base is None:  # a custom root preset: the printer must accept user presets
+        if not _flag_bit(fun, 11):  # MachineObject: is_support_user_preset = fun bit 11
+            raise RuntimeError(f"{name!r} is a custom filament with no Orca base preset and this "
+                               "printer's firmware doesn't take custom presets")
+        setting_id = orca.user_setting_id("filament", name)
+    else:  # Orca gives a custom preset its base's filament id; keep the setting id with it
+        setting_id = orca.profile_value("filament", base, "setting_id") or ""
+    orca_id = orca.filament_id(name)
+    to_bambu = {o: b for b, o in amsmap._bambu_to_orca().items()}
+    return {"profile": name, "custom": custom, "base": base if custom else None,
+            "bambu_id": to_bambu.get(orca_id, orca_id), "setting_id": setting_id,
+            "type": first(get("filament_type")) or "",
+            "temp_min": int(first(get("nozzle_temperature_range_low")) or 0),
             "temp_max": int(first(get("nozzle_temperature_range_high")) or 0),
             "color": first(get("default_filament_colour")) or ""}
+
+
+def _flag_bit(hexstr: str, bit: int) -> bool:
+    try:
+        return bool((int(hexstr, 16) >> bit) & 1)
+    except (TypeError, ValueError):
+        return False
 
 
 def _machine_model(serial: str) -> str:
@@ -402,8 +436,9 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
     loads a new spool; check printer_status first to see what each slot holds.
 
     slot: tray index, AMS 1 slot 1 = 0 (same as start_print's ams_slots).
-    filament: an Orca filament profile, e.g. "Bambu PETG HF" or "Generic PLA" (the
-    variant for this printer is picked; see list_profiles kind=filament).
+    filament: an Orca filament profile, system or the user's own (list_profiles
+    kind=filament, `custom`), e.g. "Bambu PETG HF" or "OVERTURE PLA Basic"; without the
+    '@...' suffix the variant for this printer and nozzle is picked, the user's own first.
     color: hex like "#1A1A1A". clear=true empties the slot's info.
     Bambu spools with an RFID tag are read from the tag and can't be changed (as in Orca).
     Refused while printing."""
@@ -422,7 +457,8 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
     else:
         if not filament:
             raise ValueError("give filament (an Orca filament profile) or clear=true")
-        preset = _filament_preset(filament, _machine_model(pr.serial), p.get("nozzle_diameter") and float(p["nozzle_diameter"]))
+        preset = _filament_preset(filament, _machine_model(pr.serial),
+                                  p.get("nozzle_diameter") and float(p["nozzle_diameter"]), p.get("fun", ""))
         col = amsmap.tray_color(color or tray.get("tray_color") or preset["color"] or "#FFFFFF")
     pr.set_tray(amsmap.filament_setting(ams_id, slot_id, preset, col))
     now = {}
@@ -436,6 +472,10 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
                                   "nozzle_temp": [now.get("nozzle_temp_min"), now.get("nozzle_temp_max")]}}
     if preset:
         out["profile"] = preset["profile"]
+        if preset["base"]:
+            out["note"] = (f"custom preset: the printer and Bambu's apps list this slot as "
+                           f"{preset['base']} (Orca gives a custom preset its base's filament id); "
+                           "type, colour and nozzle temperatures are the custom preset's")
         if now.get("tray_info_idx") != preset["bambu_id"] or now.get("tray_color") != col:
             out["warning"] = "the printer hasn't reported the change yet; check printer_status"
     return out

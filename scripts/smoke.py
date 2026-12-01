@@ -65,6 +65,49 @@ with tempfile.TemporaryDirectory() as tmp:
     img = rpreview.render_plate(rgcode.load(Path(pl["file"])), Path(tmp) / "plate.png", bed, boxes)
     assert Path(img["image"]).stat().st_size > 10000, img
 
+# The user's own presets, as Orca loads them, from a throwaway Orca data dir
+import json  # noqa: E402
+from agentslicer.bridge import orca_printers  # noqa: E402
+real_system = next((d / "system" for d in orca_printers.data_dirs() if (d / "system").is_dir()), None)
+with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp)
+    (data / "OrcaSlicer.conf").write_text(json.dumps({"app": {"preset_folder": "u1"}}))
+    fil = data / "user" / "u1" / "filament"
+    (fil / "base").mkdir(parents=True)
+    (fil / "Test PLA @Bambu Lab P2S 0.4 nozzle.json").write_text(json.dumps({
+        "name": "Test PLA @Bambu Lab P2S 0.4 nozzle", "from": "User", "inherits": "Generic PLA @BBL P2S",
+        "filament_id": "Pdeadbee", "nozzle_temperature": ["211"], "version": "2.5.0.0",
+        "filament_settings_id": ["Test PLA @Bambu Lab P2S 0.4 nozzle"],
+        "compatible_printers": ["Bambu Lab P2S 0.4 nozzle"]}))
+    (fil / "base" / "Root PLA.json").write_text(json.dumps({
+        "name": "Root PLA", "from": "User", "inherits": "", "filament_id": "Proot001",
+        "filament_type": ["PLA"]}))
+    (fil / "base" / "Root PLA.info").write_text("setting_id = abc-123\nbase_id = null\n")
+    real_conf, orca._USER_CACHE = orca_printers.config_path, {}
+    orca_printers.config_path = lambda: data / "OrcaSlicer.conf"
+    try:
+        assert orca.user_custom("filament", "P2S") == ["Test PLA @Bambu Lab P2S 0.4 nozzle"], orca.user_custom("filament", "P2S")
+        assert "Root PLA" in orca.list_profiles("filament", "Root")
+        # Orca: a user preset that inherits takes its parent's filament id; a root keeps its own
+        assert orca.filament_id("Test PLA @Bambu Lab P2S 0.4 nozzle") == orca.filament_id("Generic PLA @BBL P2S")
+        assert orca.filament_id("Root PLA") == "Proot001"
+        assert orca.system_base("filament", "Test PLA @Bambu Lab P2S 0.4 nozzle") == "Generic PLA @BBL P2S"
+        assert orca.system_base("filament", "Root PLA") is None
+        assert orca.user_setting_id("filament", "Root PLA") == "abc-123"
+        assert orca.profile_value("filament", "Test PLA @Bambu Lab P2S 0.4 nozzle", "nozzle_temperature") == ["211"]
+        assert orca.profile_value("filament", "Test PLA @Bambu Lab P2S 0.4 nozzle", "filament_type") == ["PLA"]
+        if real_system:  # the CLI resolves a user preset against <datadir>/system
+            (data / "system").symlink_to(real_system, target_is_directory=True)
+            u = orca.slice_models([ROOT / "test/cube20.stl"], data / "out", "Bambu Lab P2S 0.4 nozzle",
+                                  "0.20mm Standard @BBL P2S", ["Test PLA @Bambu Lab P2S 0.4 nozzle"])
+            cfg = json.loads(zipfile.ZipFile(u["file"]).read("Metadata/project_settings.config"))
+            assert cfg["nozzle_temperature"][0] == "211", cfg["nozzle_temperature"]
+            print("user preset slice:", cfg["filament_settings_id"], cfg["nozzle_temperature"][0])
+        else:
+            print("user preset slice: skipped (no Orca data dir with system profiles)")
+    finally:
+        orca_printers.config_path, orca._USER_CACHE = real_conf, {}
+
 hits = [h["key"] for h in settings.search("stringing")]
 assert "retraction_length" in hits, hits
 assert settings.describe(["wall_loops"])["wall_loops"]["type"] == "int"

@@ -7,7 +7,7 @@
 
 Let an AI agent slice with OrcaSlicer, look at the result, and run a Bambu Lab printer over LAN (tested on a P2S), through MCP.
 
-AgentSlicer is built on top of your OrcaSlicer install, not beside it: it uses Orca's own profiles, the printers you connected in Orca, and Orca's CLI. There is nothing to configure.
+AgentSlicer is built on top of your OrcaSlicer install, not beside it: it uses Orca's own profiles (and your own custom presets from Orca), the printers you connected in Orca, and Orca's CLI. There is nothing to configure.
 
 ## Requirements
 
@@ -67,7 +67,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 
 | Tool | Does |
 |---|---|
-| `list_profiles` | Orca machine / process / filament profile names |
+| `list_profiles` | Orca machine / process / filament profile names, system and your own (`custom`) |
 | `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value) |
 | `plate_layout` | Bed size and each part's footprint, plus a tight one-plate packing, to plan a plate |
 | `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews |
@@ -75,7 +75,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |
 | `plan_ams_mapping` | Which AMS slot each filament prints from (Orca's own matching), with warnings |
-| `set_ams_filament` | Set what an AMS slot or the external spool holds (filament profile + colour), like Orca's slot editor; RFID spools are read-only |
+| `set_ams_filament` | Set what an AMS slot or the external spool holds (system or custom filament profile + colour), like Orca's slot editor; RFID spools are read-only |
 | `printer_status` | State, current step, temps, AMS trays, error code + text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |
@@ -86,6 +86,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 
 ## Notes (verified on P2S, Orca 2.5.3)
 
+- Custom presets are read from Orca's active user folder (`user/<preset_folder>` in Orca's data dir, as Orca loads them). Every tool that takes a profile name takes them. For slicing, the CLI resolves their `inherits` against Orca's installed system profiles, so `slice` passes `--datadir` (read only) when one is used. A custom filament that builds on an Orca preset gets that preset's filament id, as in Orca, so on the printer an AMS slot set to "OVERTURE PLA Basic" shows as Generic PLA, with the custom preset's type, colour and temperatures.
 - The Orca CLI resolves profile `inherits` itself when given system profile files from a vendor tree with its manifest (`profiles/BBL.json` in the cache). It leaves `printer_model_id` blank, so `slice` patches it (P2S = N7).
 - The printer moves uploaded files to `/cache` after a print; `start_print` uploads every time.
 - Print options `auto_bed_leveling`, `extrude_cali_flag`, `nozzle_offset_cali` take 0/1/2 = off/on/auto (Orca `PrintOption::getValueInt`). Wire format reference: `agentslicer/bridge/fixtures/orca-project_file-p2s.json`.

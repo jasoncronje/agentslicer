@@ -66,6 +66,14 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    (slot 0 = AMS 1 slot 1; `external_spool=true` for the external spool), then
    plan again. Only change slots the user told you about.
 
+## The user's own presets
+
+`list_profiles` returns `system` and `custom`: the user's own filament and process
+presets from Orca (e.g. their tuned "OVERTURE PLA Basic @Bambu Lab P2S 0.4 nozzle"
+or "0.20mm Gridfinity Bins @BBL P2S"). When the user names a brand or a job that a
+custom preset matches, use it for `slice`, `find_settings` and `set_ams_filament`
+rather than a generic system preset, and say which one you used.
+
 ## Finding settings
 
 `find_settings` covers all of Orca's 600+ settings:

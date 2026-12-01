@@ -44,37 +44,149 @@ def _manifest() -> dict:
     return json.loads((_profiles() / f"{VENDOR}.json").read_text(encoding="utf-8"))
 
 
-def list_profiles(kind: str, contains: str = "") -> list[str]:
-    """kind: machine | process | filament. Only instantiable presets are listed."""
-    key = {"machine": "machine_list", "process": "process_list", "filament": "filament_list"}[kind]
+KIND_KEYS = {"machine": "machine_list", "process": "process_list", "filament": "filament_list"}
+
+
+def list_profiles(kind: str, contains: str = "", user: bool = True) -> list[str]:
+    """kind: machine | process | filament. Instantiable system presets, then the user's
+    own presets from Orca (user=False leaves those out)."""
     out = []
-    for entry in _manifest()[key]:
+    for entry in _manifest()[KIND_KEYS[kind]]:
         name = entry["name"]
         if name.startswith("fdm_") or name.endswith("@base") or "common" in name or " template " in name:
             continue
         if contains.lower() in name.lower():
             out.append(name)
+    if user:
+        out += [n for n in user_custom(kind, contains) if n not in out]
     return out
 
 
+def user_custom(kind: str, contains: str = "") -> list[str]:
+    """The user's presets whose name, or the system preset they build on, contains
+    `contains` (so "Overture TPU 95A" on Generic TPU @BBL P2S matches "P2S")."""
+    c = contains.lower()
+    out = []
+    for n in user_presets(kind):
+        try:
+            base = system_base(kind, n) or ""
+        except SliceError:
+            base = ""
+        if c in n.lower() or c in base.lower():
+            out.append(n)
+    return out
+
+
+# ---- the user's own presets, as Orca loads them ----
+
+def user_dir() -> Path | None:
+    """Orca's active user preset folder: <data dir>/user/<app.preset_folder>, or
+    user/default when nobody is signed in (PresetBundle::load_presets)."""
+    from agentslicer.bridge import orca_printers
+    try:
+        conf = orca_printers.config_path()
+        folder = (json.loads(conf.read_text(encoding="utf-8")).get("app") or {}).get("preset_folder")
+    except Exception:  # no Orca config (e.g. a container without Orca's data dir)
+        return None
+    d = conf.parent / "user" / (folder or "default")
+    return d if d.is_dir() else None
+
+
+_USER_CACHE: dict = {}
+
+
+def user_presets(kind: str) -> dict[str, Path]:
+    """name -> file for the user's presets of a kind, including custom roots in base/
+    (PresetCollection::load_presets loads base/ first)."""
+    d = user_dir()
+    if d is None:
+        return {}
+    dirs = [d / kind / "base", d / kind]
+    stamp = tuple((x, x.stat().st_mtime_ns) for x in dirs if x.is_dir())
+    hit = _USER_CACHE.get(kind)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    out: dict[str, Path] = {}
+    for x, _ in stamp:
+        for f in sorted(x.glob("*.json")):
+            try:
+                name = json.loads(f.read_text(encoding="utf-8")).get("name") or f.stem
+            except (OSError, ValueError):
+                continue
+            out.setdefault(name, f)
+    _USER_CACHE[kind] = (stamp, out)
+    return out
+
+
+def is_user_preset(kind: str, name: str) -> bool:
+    return name not in _system_paths(kind) and name in user_presets(kind)
+
+
+def _system_paths(kind: str) -> dict[str, Path]:
+    root = _profiles() / VENDOR
+    return {e["name"]: root / e["sub_path"] for e in _manifest()[KIND_KEYS[kind]]}
+
+
 def _profile_path(kind: str, name: str) -> Path:
-    key = {"machine": "machine_list", "process": "process_list", "filament": "filament_list"}[kind]
-    for entry in _manifest()[key]:
-        if entry["name"] == name:
-            return _profiles() / VENDOR / entry["sub_path"]
-    raise SliceError(f"unknown {kind} profile: {name!r} (use list_profiles)")
+    path = _system_paths(kind).get(name) or user_presets(kind).get(name)
+    if path is None:
+        raise SliceError(f"unknown {kind} profile: {name!r} (use list_profiles)")
+    return path
+
+
+def _load_profile(kind: str, name: str) -> dict:
+    return json.loads(_profile_path(kind, name).read_text(encoding="utf-8"))
 
 
 def profile_value(kind: str, name: str, key: str):
-    """A setting's value for a system profile, following its inherits chain."""
+    """A setting's value for a system or user profile, following its inherits chain."""
     seen = set()
     while name and name not in seen:
         seen.add(name)
-        data = json.loads(_profile_path(kind, name).read_text(encoding="utf-8"))
+        data = _load_profile(kind, name)
         if key in data:
             return data[key]
         name = data.get("inherits")
     return None
+
+
+def system_base(kind: str, name: str) -> str | None:
+    """The first system preset in a profile's inherits chain (itself if it is one);
+    None for a custom root preset."""
+    seen = set()
+    while name and name not in seen:
+        seen.add(name)
+        if not is_user_preset(kind, name):
+            return name
+        name = _load_profile(kind, name).get("inherits")
+    return None
+
+
+def filament_id(name: str) -> str:
+    """Preset::filament_id as Orca loads it: a user preset that inherits takes its
+    parent's id, whatever its own file says (PresetCollection::resolve_user_preset);
+    a custom root keeps its own; system presets take theirs from their chain."""
+    seen = set()
+    while name and name not in seen:
+        seen.add(name)
+        data = _load_profile("filament", name)
+        if is_user_preset("filament", name):
+            if data.get("inherits"):
+                name = data["inherits"]
+                continue
+            return data.get("filament_id") or ""
+        return profile_value("filament", name, "filament_id") or ""
+    return ""
+
+
+def user_setting_id(kind: str, name: str) -> str:
+    """The cloud setting id Orca keeps for a user preset in its .info file."""
+    path = user_presets(kind).get(name)
+    info = path.with_suffix(".info") if path else None
+    if not info or not info.is_file():
+        return ""
+    m = re.search(r"^setting_id\s*=\s*(\S*)", info.read_text(encoding="utf-8"), re.M)
+    return "" if not m or m.group(1) == "null" else m.group(1)
 
 
 # Settings that carry a maker's intent when their base profile can't be resolved here.
@@ -207,6 +319,11 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
            # reach result.json on Linux; its log has them on every platform.
            "--debug", "2", "--logfile", str(out_dir / "orca.log")]
     (out_dir / "orca.log").unlink(missing_ok=True)
+    # The CLI resolves a user preset's `inherits` through a preset bundle loaded from its
+    # data dir, which is empty unless --datadir is given (OrcaSlicer.cpp resolve_preset).
+    used = [("machine", machine), ("process", process)] + [("filament", f) for f in filaments]
+    if any(is_user_preset(k, n) for k, n in used):
+        cmd += ["--datadir", str(user_dir().parent.parent)]
     # --arrange 0 keeps every object where the input file puts it
     cmd += ["--arrange", "1" if arrange else "0"]
     if arrange and arrange_rotations:

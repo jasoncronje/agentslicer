@@ -90,12 +90,14 @@ def file_filaments(path: Path, plate: int = 1) -> tuple[list[dict], int]:
         idx = int(a["id"]) - 1
         profile = names[idx] if idx < len(names) else ""
         fid = ids[idx] if idx < len(ids) else ""
-        if not fid and profile:  # the Orca CLI leaves filament_ids blank; read the profile
+        if profile:
+            # The id Orca gives the preset (a custom preset takes its parent's), which is
+            # what a slot set from Orca holds; the CLI writes blank or the file's own id.
             try:
-                from agentslicer.slicer.orca import profile_value
-                fid = profile_value("filament", profile, "filament_id") or ""
+                from agentslicer.slicer.orca import filament_id
+                fid = filament_id(profile) or fid
             except Exception:
-                fid = ""
+                pass
         out.append({"index": idx, "type": a.get("type", ""), "color": a.get("color", ""),
                     "used_g": float(a.get("used_g", 0) or 0), "filament_id": fid,
                     "profile": profile})
