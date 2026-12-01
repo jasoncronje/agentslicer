@@ -187,11 +187,13 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     preview_image / plate_image). Always show both images to the user, e.g. as
     Markdown images with their absolute paths."""
     out = WORK / "sliced"
-    kept = {}
+    kept, kept_notes = {}, []
     if keep_model_settings:
         for m in models:
             if str(m).lower().endswith(".3mf"):
-                kept.update(orca.project_process_settings(Path(m)))
+                settings, note = orca.project_kept_settings(Path(m))
+                kept.update(settings)
+                kept_notes += [note] if note else []
         kept = {k: v for k, v in kept.items() if k not in (overrides or {})}
         if kept:
             overrides = dict(kept, **(overrides or {}))
@@ -232,6 +234,8 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
         result["kept_note"] = ("The model's own print settings (as its maker saved them, e.g. "
                                "supports) were applied on top of the chosen profile. Tell the "
                                "user which ones matter.")
+    if kept_notes:
+        result["kept_note"] = " ".join([result.get("kept_note", "")] + kept_notes).strip()
     if any("support generation" in w for w in result.get("orca_warnings", [])):
         result["needs_support"] = True
         result["advice"] = ("Orca's support check says this model needs support, and support is "
