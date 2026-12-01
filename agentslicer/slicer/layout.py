@@ -18,7 +18,7 @@ from collections import Counter
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +35,7 @@ class Part:
     model: str           # file it came from
     name: str            # file stem, or the object's name in a 3MF
     tris: np.ndarray     # (n, 3, 3) triangles in file coordinates (mm)
+    dropped: list[str] = field(default_factory=list)  # 3MF volumes left out: "modifier 'x'"
 
     def xy(self) -> np.ndarray:
         return self.tris[:, :, :2].reshape(-1, 2)
@@ -88,52 +89,108 @@ def _matrix(s: str | None) -> np.ndarray:
     return m
 
 
-def _read_3mf(path: Path) -> list[tuple[str, np.ndarray]]:
-    """One (name, triangles) per build item, with component and item transforms applied."""
+# 3MF `unit` attribute -> mm (3MF core spec; millimeter when absent or unknown).
+_UNITS = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0, "inch": 25.4,
+          "foot": 304.8, "meter": 1000.0}
+# Volume kinds that change how Orca slices an object but are not printed themselves.
+_NOT_PRINTED = {"modifier_part": "modifier", "support_blocker": "support blocker",
+                "support_enforcer": "support enforcer"}
+
+
+def _model_settings(cfg: ET.Element) -> tuple[dict[str, str], dict[str, dict[str, tuple]]]:
+    """Orca/Bambu Metadata/model_settings.config -> object names and each object's volumes.
+
+    <object id> is the build item's objectid; <part id> is the id of the mesh object that
+    volume's component points at. Volumes: {object id: {part id: (subtype, name)}}."""
+    names, volumes = {}, {}
+    for o in cfg.iter("object"):
+        n = o.find("metadata[@key='name']")
+        if n is not None:
+            names[o.get("id")] = n.get("value")
+        for part in o.iterfind("part"):
+            kind = part.get("subtype") or ""
+            for key in ("volume_type", "part_type"):  # older files keep the kind here
+                old = part.find(f"metadata[@key='{key}']")
+                if old is not None:
+                    kind = old.get("value") or kind
+            pn = part.find("metadata[@key='name']")
+            volumes.setdefault(o.get("id"), {})[part.get("id")] = (
+                kind, pn.get("value") if pn is not None else None)
+    return names, volumes
+
+
+def _read_3mf(path: Path) -> list[tuple[str, np.ndarray, list[str]]]:
+    """One (name, triangles, dropped) per printable build item, in mm, with component and
+    item transforms applied. Only normal parts are in the triangles: modifiers and support
+    blockers/enforcers are named in `dropped`, and a negative part raises."""
     with zipfile.ZipFile(path) as z:
         files = {"/" + n.lstrip("/"): n for n in z.namelist()}
         trees: dict[str, ET.Element] = {}
 
         def tree(p: str) -> ET.Element:
             if p not in trees:
+                if p not in files:
+                    raise LayoutError(f"{path.name}: {p} missing in 3MF")
                 trees[p] = ET.fromstring(z.read(files[p]))
             return trees[p]
 
-        names = {}
-        if "/Metadata/model_settings.config" in files:  # Orca/Bambu object names
-            cfg = ET.fromstring(z.read(files["/Metadata/model_settings.config"]))
-            for o in cfg.iter("object"):
-                n = o.find("metadata[@key='name']")
-                if n is not None:
-                    names[o.get("id")] = n.get("value")
+        def unit(p: str) -> float:
+            return _UNITS.get(tree(p).get("unit"), 1.0)
 
-        def obj(p: str, oid: str) -> np.ndarray:
+        def matrix(p: str, s: str | None) -> np.ndarray:
+            m = _matrix(s)
+            m[:3, 3] *= unit(p)
+            return m
+
+        names, volumes = {}, {}
+        if "/Metadata/model_settings.config" in files:
+            names, volumes = _model_settings(
+                ET.fromstring(z.read(files["/Metadata/model_settings.config"])))
+
+        def obj(p: str, oid: str, name: str, kinds: dict, dropped: list[str]) -> np.ndarray:
             el = tree(p).find(f".//m:resources/m:object[@id='{oid}']", _NS)
             if el is None:
                 raise LayoutError(f"{path.name}: object {oid} missing in {p}")
             mesh = el.find("m:mesh", _NS)
             if mesh is not None:
+                kind, vol = kinds.get(oid, ("", None))
+                vol = f"'{vol}'" if vol else f"part {oid}"
+                if kind == "negative_part":
+                    raise LayoutError(
+                        f"{path.name}: object '{name}' has a negative part ({vol}). Packing "
+                        f"or placing parts can't keep it, and without it the cut-out would "
+                        f"print solid. Slice this file with arrange=\"orca\" or "
+                        f"arrange=\"off\" and no placements.")
+                if kind in _NOT_PRINTED or kind.startswith("precise_seam"):
+                    dropped.append(f"{_NOT_PRINTED.get(kind, 'seam modifier')} {vol}")
+                    return np.zeros((0, 3, 3))
                 v = np.array([[float(x.get(k)) for k in "xyz"]
                               for x in mesh.iterfind("m:vertices/m:vertex", _NS)])
                 t = np.array([[int(x.get(k)) for k in ("v1", "v2", "v3")]
                               for x in mesh.iterfind("m:triangles/m:triangle", _NS)])
-                return v[t] if len(t) else np.zeros((0, 3, 3))
+                return v[t] * unit(p) if len(t) else np.zeros((0, 3, 3))
             out = []
             for c in el.iterfind("m:components/m:component", _NS):
-                sub = obj(c.get(_PATH) or p, c.get("objectid"))
-                out.append(_apply(sub, _matrix(c.get("transform"))))
+                sub = obj(c.get(_PATH) or p, c.get("objectid"), name, kinds, dropped)
+                out.append(_apply(sub, matrix(p, c.get("transform"))))
             return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
         root = "/3D/3dmodel.model"
         parts = []
         for item in tree(root).iterfind("m:build/m:item", _NS):
+            if item.get("printable", "1").strip().lower() in ("0", "false"):
+                continue
             oid = item.get("objectid")
-            tris = _apply(obj(item.get(_PATH) or root, oid), _matrix(item.get("transform")))
             el = tree(root).find(f".//m:resources/m:object[@id='{oid}']", _NS)
             name = names.get(oid) or (el.get("name") if el is not None else None) or f"object {oid}"
-            parts.append((re.sub(r"(?i)\.(stl|obj|step|stp|3mf)$", "", name), tris))
+            name = re.sub(r"(?i)\.(stl|obj|step|stp|3mf)$", "", name)
+            dropped: list[str] = []
+            tris = obj(item.get(_PATH) or root, oid, name, volumes.get(oid, {}), dropped)
+            if not len(tris):
+                raise LayoutError(f"{path.name}: object '{name}' has no printable part")
+            parts.append((name, _apply(tris, matrix(root, item.get("transform"))), dropped))
     if not parts:
-        raise LayoutError(f"{path.name}: no objects in 3MF")
+        raise LayoutError(f"{path.name}: no printable objects in 3MF")
     return parts
 
 
@@ -151,11 +208,19 @@ def read_parts(models: list[Path]) -> list[Part]:
         elif s == ".obj":
             parts.append(Part(str(m), m.stem, _read_obj(m)))
         elif s == ".3mf":
-            parts += [Part(str(m), n, t) for n, t in _read_3mf(m)]
+            parts += [Part(str(m), n, t, d) for n, t, d in _read_3mf(m)]
         else:
             raise LayoutError(f"{m.name}: plate layout reads STL, OBJ and 3MF (convert "
                               f"{s or 'this file'} to STL first)")
     return parts
+
+
+def dropped_warnings(parts: list[Part]) -> list[str]:
+    """One warning per 3MF volume left out of a part (a file listed twice warns once)."""
+    return list(dict.fromkeys(
+        f"{Path(p.model).name}: {d} on object '{p.name}' was not kept (an STL can't carry "
+        f"it); slice the 3MF itself with arrange=\"orca\" or \"off\" to keep it"
+        for p in parts for d in p.dropped))
 
 
 # ---------------------------------------------------------------- geometry
