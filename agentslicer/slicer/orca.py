@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import shutil
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 
@@ -297,15 +299,62 @@ def _flag(key: str, value) -> list[str]:
     return [f"--{key.replace('_', '-')}={value}"]
 
 
+def output_name(stem: str, now: float | None = None) -> str:
+    """A unique, readable name for a sliced file: <stem>-<YYYYMMDD-HHMMSS>-<4 hex>.gcode.3mf.
+    It is also the job name on the printer's screen (bambu.job_name), so the stem is
+    kept short."""
+    stem = stem[:40].rstrip(" ._-") or "model"
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return f"{stem}-{stamp}-{secrets.token_hex(2)}.gcode.3mf"
+
+
+def job_dir(root: Path, now: float | None = None) -> Path:
+    """A fresh scratch folder path for one slice (not created yet)."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return root / f"{stamp}-{secrets.token_hex(4)}"
+
+
+def prune(folder: Path, keep: int, min_age: float = 86400, pattern: str = "*",
+          now: float | None = None) -> list[Path]:
+    """Delete all but the `keep` newest entries matching `pattern`, never one changed
+    in the last `min_age` seconds (a print may still be running from it). Returns
+    what was deleted."""
+    now = time.time() if now is None else now
+    aged = []
+    for f in folder.glob(pattern):
+        try:
+            aged.append((f.stat().st_mtime, f))
+        except OSError:  # another call pruned it first
+            pass
+    aged.sort(key=lambda a: (a[0], a[1].name), reverse=True)
+    gone = []
+    for mtime, f in aged[max(keep, 0):]:
+        if now - mtime < min_age:
+            continue
+        if f.is_dir():
+            shutil.rmtree(f, ignore_errors=True)
+        else:
+            f.unlink(missing_ok=True)
+        gone.append(f)
+    return gone
+
+
 def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
                  filaments: list[str], bed_type: str = "supertack",
                  overrides: dict | None = None, arrange: bool = True,
                  orient: bool = False, arrange_rotations: bool = False,
-                 timeout: int = 600) -> dict:
+                 timeout: int = 600, work_dir: Path | None = None) -> dict:
+    """Slice into out_dir under a unique name (output_name), so a re-slice never
+    replaces a file a print was started from. Orca runs in work_dir, a scratch folder
+    of this call's own (default: a fresh one under out_dir/jobs): its log and temp
+    files have fixed names, so two slices must not share one. The folder is removed
+    after a successful slice and kept after a failed one, for its orca.log."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(models[0]).stem + ".gcode.3mf"
-    out_3mf = out_dir / name
-    out_3mf.unlink(missing_ok=True)
+    work = work_dir or job_dir(out_dir / "jobs")
+    name = output_name(Path(models[0]).stem)
+    while (out_dir / name).exists():
+        name = output_name(Path(models[0]).stem)
+    tmp_3mf = work / name
     try:
         exe = sync.orca_binary()
     except sync.SyncError as e:
@@ -314,11 +363,10 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
            "--curr-bed-type", BED_TYPES.get(bed_type, bed_type),
            "--load-settings", f"{_profile_path('machine', machine)};{_profile_path('process', process)}",
            "--load-filaments", ";".join(str(_profile_path("filament", f)) for f in filaments),
-           "--outputdir", str(out_dir), "--export-3mf", name,
+           "--outputdir", str(work), "--export-3mf", name,
            # Orca's slicing warnings (e.g. "needs support" while support is off) only
            # reach result.json on Linux; its log has them on every platform.
-           "--debug", "2", "--logfile", str(out_dir / "orca.log")]
-    (out_dir / "orca.log").unlink(missing_ok=True)
+           "--debug", "2", "--logfile", str(work / "orca.log")]
     # The CLI resolves a user preset's `inherits` through a preset bundle loaded from its
     # data dir, which is empty unless --datadir is given (OrcaSlicer.cpp resolve_preset).
     used = [("machine", machine), ("process", process)] + [("filament", f) for f in filaments]
@@ -333,16 +381,19 @@ def slice_models(models: list[Path], out_dir: Path, machine: str, process: str,
     for k, v in (overrides or {}).items():
         cmd += _flag(k, v)
     cmd += [str(Path(m).resolve()) for m in models]
-    # The CLI writes its temp 3MF relative to the cwd, so run inside out_dir.
-    r = subprocess.run(cmd, cwd=out_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    # The CLI writes its temp 3MF relative to the cwd, so run inside the scratch folder.
+    work.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     log = (r.stdout + r.stderr).strip()
-    if r.returncode != 0 or not out_3mf.exists():
+    if r.returncode != 0 or not tmp_3mf.exists():
         errors = [l for l in log.splitlines() if re.search(r"error|fail|can not|invalid", l, re.I)]
-        raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors[-5:]) or log[-500:]))
-    _patch_model_id(out_3mf, _model_id(machine))
-    warnings = _slicing_warnings(out_dir / "orca.log")
-    for junk in ("plate_1.gcode", "00000.log", "orca.log"):
-        (out_dir / junk).unlink(missing_ok=True)
+        raise SliceError(f"orca exit {r.returncode}: " + ("; ".join(errors[-5:]) or log[-500:])
+                         + f" (log: {work / 'orca.log'})")
+    _patch_model_id(tmp_3mf, _model_id(machine))
+    warnings = _slicing_warnings(work / "orca.log")
+    # moved in only once complete, so a reader never sees a half-written file
+    out_3mf = Path(shutil.move(tmp_3mf, out_dir / name))
+    shutil.rmtree(work, ignore_errors=True)
     result = {"file": str(out_3mf), **slice_info(out_3mf)}
     if warnings:
         result["orca_warnings"] = warnings
