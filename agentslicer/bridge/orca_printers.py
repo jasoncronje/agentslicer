@@ -59,8 +59,15 @@ def config_path() -> Path:
         "). Open OrcaSlicer and connect the printer in the Device tab first.")
 
 
+def _json_text(text: str) -> str:
+    """The config's JSON without Orca's trailing "# MD5 checksum <hex>" line, which the
+    Windows build appends after the JSON (AppConfig.cpp appconfig_md5_hash_line)."""
+    cut = text.rstrip().rfind("\n# MD5 checksum ")
+    return text[:cut] if cut >= 0 else text
+
+
 def _load() -> dict:
-    return json.loads(config_path().read_text(encoding="utf-8"))
+    return json.loads(_json_text(config_path().read_text(encoding="utf-8")))
 
 
 def printers() -> list[dict]:

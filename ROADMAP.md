@@ -96,7 +96,7 @@ Fix these before adding features.
 ### 9. User presets
 
 - **Type:** feature (seen in real use)
-- **Status:** in progress: uncommitted work on user presets was in the working tree on 2026-11-30.
+- **Status:** built in commit `c0bd223` (2026-11-30). Not re-reviewed here.
 - **Where:** `agentslicer/slicer/orca.py`, `_manifest` and `_profile_path` (system profiles only)
 - **Problem:** custom filament, process and machine presets saved in Orca can't be listed or used. In real use an agent sliced with Generic PETG instead of the user's Overture PETG preset, and only re-applied the preset's changes as overrides after the user asked. That workaround is fragile: it depends on the agent noticing, reading the preset by hand and copying every changed value. `set_ams_filament` has the same limit, so a slot can't be set to a custom filament either.
 - **Build:** the presets are plain JSON in Orca's data dir, `user/<account id or default>/{filament,process,machine}/*.json`, each with `inherits` naming a system profile.
