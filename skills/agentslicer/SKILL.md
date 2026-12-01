@@ -33,6 +33,37 @@ the user must connect it in Orca's Device tab (LAN mode) first.
   which cannot be undone. Say what you saw either way.
 - `resume_print` only with the user's OK for this paused print
   (`user_confirmed=true`), after they have seen why it was paused.
+- `load_filament` and `unload_filament` heat the nozzle and move filament: only
+  with the user's OK for that load or unload (`user_confirmed=true`), naming the
+  slot. Never to "tidy up" on your own.
+
+## Filament in the printer
+
+- **The user loads or swaps a spool:** record it with
+  `set_ams_filament(slot, filament, color)` (slot 0 = AMS 1 slot 1;
+  `external_spool=true` for the spool holder) so the printer, the slice and the
+  AMS matching all know what is there. Bambu spools with an RFID tag set
+  themselves and can't be changed. Only change slots the user told you about.
+- **Before slicing for a printer:** pass `printer` to `slice` and leave
+  `filaments` out. The filament profile and colour are then the spool loaded in
+  that printer: the tray feeding the nozzle, else the first loaded tray. Read
+  `used.filaments` back: the tray it named, why (`picked_because`), the other
+  loaded trays (`other_trays`) and, when set, `printer_skipped` (that tray has no
+  filament set or no profile for this machine, so Orca's saved filament or the
+  default was used: ask the user). Want another spool, or a model with several
+  filaments: pass `filaments` and `filament_colors` yourself, one per slot.
+- **Will the spool last?** `plan_ams_mapping` and `start_print` warn when a
+  tray holds less than the plate needs. Only spools that report what is left do
+  (Bambu RFID spools with `ams_settings`' `remaining_estimate` on); for any
+  other spool, ask the user if a long print is at stake.
+- **Feeding and pulling back:** `load_filament(slot=...)` or
+  `load_filament(external_spool=true)`, and `unload_filament()`, each with the
+  user's OK. They take a minute or two: watch `step` in `printer_status`.
+- **AMS behaviour:** `ams_settings()` shows read-on-insert, read-on-power-up,
+  remaining estimate, auto refill and air-print detection; pass one to change it
+  when the user asks. Null means the printer doesn't report it.
+- **Pressure advance:** `ams_k_profile(slot=...)` lists the printer's saved K
+  profiles for the filament in a slot; `cali_idx=N` selects one, -1 the default.
 
 ## Several printers
 
@@ -68,8 +99,11 @@ there; that one is the default for every tool. With more than one:
    needs it (e.g. the filament that is actually loaded).
    **Check the plate first** (see "Bed plate check"): bed type sets the bed
    temperatures in the G-code, so a wrong one found later means a re-slice.
-2. Before slicing, read `printer_status` (AMS trays) and pass the loaded spool
-   colours as `filament_colors`, so AMS matching picks the right slots.
+2. Before slicing for a printer, pass `printer` to `slice` and leave `filaments`
+   out: the filament and its colour then match the spool loaded there (see
+   "Filament in the printer"), and AMS matching finds it again. Passing
+   `filaments` yourself: also pass the loaded spool colours as `filament_colors`
+   (from `printer_status`).
 3. `slice(models=[absolute paths], ..., overrides={...})`. Only use setting keys
    you got from `find_settings`; an unknown key fails the slice. For a project
    `.3mf` (MakerWorld downloads), the maker's own print settings (supports,
@@ -126,7 +160,8 @@ there; that one is the default for every tool. With more than one:
    first layer footprint, seams) and `preview` (iso, top, plate, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
 8. `plan_ams_mapping` to show which spool each filament will use; resolve any
-   warning (no matching type, colour far off, spool under 10%) with the user.
+   warning (no matching type, colour far off, spool under 10%, a spool that
+   holds less than the plate needs) with the user.
    If the user says a slot holds something else than the printer reports (a new
    spool, wrong colour), fix it with `set_ams_filament(slot, filament, color)`
    (slot 0 = AMS 1 slot 1; `external_spool=true` for the external spool), then
@@ -166,7 +201,7 @@ For filaments it also returns `library`: Orca's filament library of other brands
 system or custom preset: search by brand or material (`contains="Overture"`), since
 the ones ending "@System" fit every printer and don't match a printer name. Prefer
 one made for the user's printer ("... @BBL P2S") over the "@System" one, and a
-custom preset over both. `slice` takes them by name; `set_ams_filament` doesn't.
+custom preset over both. `slice` and `set_ams_filament` take them by name.
 
 ## Finding settings
 

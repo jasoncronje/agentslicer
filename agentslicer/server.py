@@ -49,6 +49,9 @@ mcp = MCPServer(
         "overhangs, missing supports; read the slice's `used` block back to the user) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
+        "When the user loads a new spool, record it with set_ams_filament; before slicing for "
+        "a printer pass `printer` so the filament matches what is loaded. load_filament and "
+        "unload_filament heat the nozzle and move filament: only with the user's OK. "
         "If you are not sure what the camera shows, pause_print (resume_print continues it, "
         "with the user's OK); stop_print cannot be undone. "
         "Errors in status are explained: 'error_text' for the print error code, and a 'text' "
@@ -226,9 +229,19 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     follow what Orca saved for that profile. Pass it whenever there are several
     printers. If the printer can't be reached or has no matching profile, the slice
     still runs with the next choice and used.machine.printer_skipped says why.
+    With `printer` and no `filaments`, the filament is the one loaded in that printer:
+    the tray feeding the nozzle now, else the first loaded tray (lowest AMS slot, the
+    external spool last), as the profile with that tray's filament id that fits the
+    machine, and filament_colors defaults to that tray's colour. used.filaments then has
+    source "printer" and names the tray (tray, tray_index, picked_because, other_trays;
+    also_matching lists other profiles with the same id, e.g. the user's own): tell the
+    user which spool the slice is for, and pass `filaments` yourself when they want
+    another one or the model needs several. A tray with no filament set, or with no
+    profile here for this machine, is skipped: used.filaments.printer_skipped says why
+    and Orca's saved filament or the default is used.
     The result's `used` block names the machine, nozzle, process, filaments and
-    bed_type with each one's source: "caller", "printer" (machine and nozzle only: the
-    actual printer), "orca" (the user's saved choice in Orca) or "default"
+    bed_type with each one's source: "caller", "printer" (machine, nozzle and the
+    loaded filament: the actual printer), "orca" (the user's saved choice in Orca) or "default"
     (orca_skipped says why Orca's choice wasn't used). Read `used`
     back to the user before printing; a wrong bed_type means wrong bed temperatures.
     overrides: Orca setting keys to values,
@@ -277,9 +290,14 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     out, job = WORK / "sliced", orca.job_dir(WORK / "jobs")
     used = orca_choices.resolve_slice(
         machine, process, filaments, bed_type,
-        printer=_printer_machine(printer) if printer and not machine else None)
+        printer=_printer_machine(printer, trays=not filaments)
+        if printer and not (machine and filaments) else None)
     machine, process, filaments, bed_type = (
         used[k]["value"] for k in ("machine", "process", "filaments", "bed_type"))
+    if filament_colors:
+        used.pop("filament_colors", None)
+    elif "filament_colors" in used:
+        filament_colors = used["filament_colors"]["value"]
     kept, kept_notes = {}, []
     if keep_model_settings:
         for m in models:
@@ -526,7 +544,9 @@ def plan_ams_mapping(file: str, plate: int = 1, printer: str | None = None) -> d
     """Which AMS slot (or external spool) each filament in a sliced .gcode.3mf would print
     from, chosen exactly like Orca's Print dialog: same material type required, then
     closest colour, ties to the same filament. Includes warnings (nothing loaded for a
-    material, colour far off, spool nearly empty, two filaments on one spool).
+    material, colour far off, spool nearly empty, a spool that holds less than the plate
+    needs from it (only for spools that report what is left: Bambu RFID spools with the
+    remaining estimate on, see ams_settings), two filaments on one spool).
     start_print uses this automatically when ams_slots is omitted, and won't start while
     it has warnings."""
     return amsmap.plan(Path(file), _printer(printer).report(), plate)
@@ -544,7 +564,7 @@ def _filament_preset(name: str, model: str, nozzle: float | None, fun: str = "")
     """An Orca filament profile (system or the user's own) by name; a name without its
     '@...' suffix picks the variant made for this printer and nozzle."""
     machine = f"{model} {nozzle or 0.4:g} nozzle" if model else ""
-    every = orca.list_profiles("filament", "")
+    every = orca.list_profiles("filament", "") + orca.library_filaments("")
     if name not in every or (machine and _compatible(name, machine) is False):
         stem = name.lower()
         cands = [n for n in every if n.lower() == stem or n.lower().startswith(stem + " @")]
@@ -601,20 +621,42 @@ def _printer_name(serial: str) -> str:
     return next((p["name"] for p in orca_printers.printers() if p["serial"] == serial), serial)
 
 
-def _printer_machine(printer: str) -> dict:
+def _printer_machine(printer: str, trays: bool = False) -> dict:
     """The machine profile for a connected printer's model and installed nozzle, for
     orca_choices.resolve_machine. Reads the printer's report (one network call); a
     printer that can't be reached is skipped with the reason, so the slice still runs.
-    A name that is no printer in Orca raises: that is the caller's mistake."""
+    A name that is no printer in Orca raises: that is the caller's mistake.
+    trays=true adds what is loaded, from the same report, for
+    orca_choices.printer_filaments: "trays" and "current"."""
     pr = _printer(printer)
     out = {"name": _printer_name(pr.serial), "machine": None, "skipped": None}
+    if trays:
+        out.update(trays=[], current=None)
     try:
-        nozzle = guards.printer_nozzle(pr.report())
+        report = pr.report()
+        if trays:
+            out.update(_loaded(report))
+        nozzle = guards.printer_nozzle(report)
         out["machine"], out["skipped"] = orca_choices.printer_machine(
             _machine_model(pr.serial), nozzle)
     except Exception as e:
         out["skipped"] = f"could not read the printer ({type(e).__name__}: {e})"
     return out
+
+
+def _loaded(report: dict) -> dict:
+    """The printer's loaded trays, each with its name, and the index of the one feeding
+    the nozzle (None when the report doesn't say)."""
+    trays = [{**t, "tray": amsmap.tray_name(t["ams_id"], t["slot_id"])}
+             for t in amsmap.printer_trays(report)]
+    now = amsmap.current_tray(report)
+    if now is None:
+        current = None
+    elif now["external"]:
+        current = next((t["index"] for t in trays if t["external"]), None)
+    else:
+        current = amsmap.tray_index(now["ams_id"], now["slot_id"])
+    return {"trays": trays, "current": current}
 
 
 def _live(serial: str) -> dict:
@@ -641,8 +683,9 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
     loads a new spool; check printer_status first to see what each slot holds.
 
     slot: tray index, AMS 1 slot 1 = 0 (same as start_print's ams_slots).
-    filament: an Orca filament profile, system or the user's own (list_profiles
-    kind=filament, `custom`), e.g. "Bambu PETG HF" or "OVERTURE PLA Basic"; without the
+    filament: an Orca filament profile, system, from Orca's filament library or the
+    user's own (list_profiles kind=filament: `system`, `library`, `custom`), e.g.
+    "Bambu PETG HF" or "Overture Matte PLA"; without the
     '@...' suffix the variant for this printer and nozzle is picked, the user's own first.
     color: hex like "#1A1A1A". clear=true empties the slot's info.
     Bambu spools with an RFID tag are read from the tag and can't be changed (as in Orca).
@@ -683,6 +726,131 @@ def set_ams_filament(filament: str | None = None, color: str | None = None,
                            "type, colour and nozzle temperatures are the custom preset's")
         if now.get("tray_info_idx") != preset["bambu_id"] or now.get("tray_color") != col:
             out["warning"] = "the printer hasn't reported the change yet; check printer_status"
+    return out
+
+
+def _change_status(done: dict) -> dict:
+    return {k: done[k] for k in ("loading", "unloading", "state", "step", "nozzle") if k in done}
+
+
+@mcp.tool(annotations=DANGER)
+@_readable
+def load_filament(slot: int | None = None, external_spool: bool = False,
+                  user_confirmed: bool = False, printer: str | None = None) -> dict:
+    """Feed filament to the nozzle from an AMS slot or the external spool, like Load in
+    Orca's Device tab. The nozzle heats and filament moves (the printer purges some into
+    the waste chute; with another tray loaded it unloads that first), so set
+    user_confirmed=true ONLY after the user has explicitly said to load it.
+
+    slot: tray index, AMS 1 slot 1 = 0 (as in start_print's ams_slots);
+    external_spool=true for the spool holder. Refused while a print is running, paused or
+    being prepared, while the printer is already changing filament, when that tray is
+    already loaded, when the AMS slot is empty, and on printers with more than one
+    extruder. It takes a minute or two: `step` shows "Filament loading" in
+    printer_status while it runs, and errors show there."""
+    if not user_confirmed:
+        raise RuntimeError("refusing to load filament without user_confirmed=true (ask the "
+                           "user first: the nozzle heats and filament moves)")
+    done = _printer(printer).load_filament(slot, external_spool)
+    return {**_change_status(done), "note": "loading takes a minute or two; check "
+                                            "printer_status for the step and any error"}
+
+
+@mcp.tool(annotations=DANGER)
+@_readable
+def unload_filament(user_confirmed: bool = False, printer: str | None = None) -> dict:
+    """Pull the loaded filament back out of the nozzle (to its AMS slot, or free of the
+    extruder for the external spool), like Unload in Orca's Device tab. The nozzle heats
+    and filament moves, so set user_confirmed=true ONLY after the user has explicitly
+    said to unload. Unloads whatever feeds the nozzle now. Refused while a print is
+    running, paused or being prepared, while the printer is changing filament, when the
+    printer reports nothing loaded, and on printers with more than one extruder."""
+    if not user_confirmed:
+        raise RuntimeError("refusing to unload filament without user_confirmed=true (ask "
+                           "the user first: the nozzle heats and filament moves)")
+    done = _printer(printer).unload_filament()
+    return {**_change_status(done), "note": "unloading takes a minute or so; check "
+                                            "printer_status for the step and any error"}
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def ams_settings(read_on_insert: bool | None = None, read_on_power_up: bool | None = None,
+                 remaining_estimate: bool | None = None, auto_refill: bool | None = None,
+                 air_print_detect: bool | None = None, printer: str | None = None) -> dict:
+    """Show the printer's AMS settings, and change the ones you pass (as Orca's AMS
+    settings dialog). Doesn't heat or move anything by itself. With no setting given it
+    only reads.
+
+    read_on_insert: read a spool's RFID tag when it is inserted (the AMS turns the spool).
+    read_on_power_up: read every slot's tag when the printer starts.
+    remaining_estimate: estimate how much is left on Bambu spools (remain_pct in
+    printer_status; start_print's warning that a spool won't finish needs it).
+    auto_refill: when a spool runs out, carry on from another slot holding the same
+    filament (same brand, type and colour).
+    air_print_detect: stop when the nozzle prints in the air (clog or grinding).
+    A value is null when this printer's report doesn't show it; such a setting can't be
+    changed here. `settings` is what the printer reports after the change; `not_applied`
+    lists what it hasn't taken (a printer or AMS without that feature ignores it)."""
+    want = {"read_on_insert": read_on_insert, "read_on_power_up": read_on_power_up,
+            "remaining_estimate": remaining_estimate, "auto_refill": auto_refill,
+            "air_print_detect": air_print_detect}
+    now = _printer(printer).ams_settings(**want)
+    out = {"settings": now}
+    if asked := {k: v for k, v in want.items() if v is not None}:
+        out["changed"] = {k: v for k, v in asked.items() if now.get(k) == v}
+        if missed := [k for k, v in asked.items() if now.get(k) != v]:
+            out["not_applied"] = missed
+    return out
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def ams_k_profile(slot: int | None = None, external_spool: bool = False,
+                  cali_idx: int | None = None, printer: str | None = None) -> dict:
+    """The pressure-advance (K, flow dynamics) profile of an AMS slot or the external
+    spool, as the PA Profile list in Orca's slot editor. Doesn't heat or move anything.
+
+    Without cali_idx: the slot's current K and profile index (-1 = the default), and
+    the printer's saved profiles for the filament in that slot and the installed
+    nozzle (cali_idx, name, k). With cali_idx: select that profile for the slot
+    (-1 = back to the default). Profiles are made by a flow-dynamics calibration on the
+    printer or in Orca. Refused while printing, and on printers whose firmware keeps no
+    profile list."""
+    pr = _printer(printer)
+    report = pr.report()
+    p = report["print"]
+    if int(p.get("cali_version", -1)) < 0:  # Orca offers the list only with cali_version >= 0
+        raise RuntimeError("this printer's firmware reports no pressure-advance profile list")
+    ams_id, slot_id, tray = amsmap.find_tray(report, slot, external_spool)
+    where = amsmap.tray_name(ams_id, slot_id)
+    fid, nozzle = tray.get("tray_info_idx") or "", p.get("nozzle_diameter")
+    if not fid:
+        raise RuntimeError(f"{where} has no filament set (see set_ams_filament)")
+    to_orca = amsmap._bambu_to_orca()
+    profiles = [f for f in pr.k_profiles(nozzle)
+                if f["filament_id"] in (fid, to_orca.get(fid, fid))]
+    out = {"tray": where, "filament_id": fid, "nozzle": amsmap.nozzle_text(nozzle),
+           "current": {"cali_idx": tray.get("cali_idx"), "k": tray.get("k")}, "profiles": profiles}
+    if cali_idx is None:
+        return out
+    if p.get("gcode_state") in amsmap.PRINTING:
+        raise RuntimeError(f"printer is busy ({p.get('gcode_state')}): choose the profile after the print")
+    pick = next((f for f in profiles if f["cali_idx"] == cali_idx), None)
+    if cali_idx != -1 and pick is None:
+        raise ValueError(f"no K profile {cali_idx} for {where}'s filament; "
+                         f"choose from {[f['cali_idx'] for f in profiles]} or -1 (default)")
+    pr.request(amsmap.k_select(report, ams_id, slot_id, cali_idx,
+                               pick["filament_id"] if pick else fid, nozzle))
+    now = tray
+    for _ in range(4):  # the report can lag the command by a second or two
+        time.sleep(1.5)
+        _, _, now = amsmap.find_tray(pr.report(), slot, external_spool)
+        if now.get("cali_idx") == cali_idx:
+            break
+    out["current"] = {"cali_idx": now.get("cali_idx"), "k": now.get("k")}
+    if now.get("cali_idx") != cali_idx:
+        out["warning"] = "the printer hasn't reported the change yet; check again"
     return out
 
 

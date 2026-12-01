@@ -17,6 +17,12 @@ Commands:
   resume --yes           continue a paused print (needs --yes: it heats and moves)
   stop                   stop the current print; it cannot be resumed
   clear-error            dismiss the printer's current print error
+  load SLOT --yes        feed AMS tray SLOT (AMS 1 slot 1 = 0) to the nozzle, or
+  load --external --yes  the external spool (needs --yes: it heats and moves filament)
+  unload --yes           pull back the loaded filament (needs --yes, as load)
+  ams-settings           show the AMS settings; change with --read-on-insert on|off,
+                         --read-on-power-up, --remaining-estimate, --auto-refill,
+                         --air-print-detect
 
 Printer: any printer connected in OrcaSlicer (--printer NAME, default: the one
 selected in Orca). Output is JSON on stdout.
@@ -29,6 +35,7 @@ import json
 import ssl
 import sys
 import threading
+import time
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
@@ -160,6 +167,67 @@ class Printer:
         if echo.get("result") not in (None, "success", "SUCCESS"):
             raise RuntimeError(f"printer refused: {echo.get('result')} {echo.get('reason', '')}".strip())
         return echo
+
+    def _command(self, payload: dict, timeout: float = 10) -> dict:
+        """Send a print command and return the printer's echo of it ({} when it sends
+        none in time); a refused command raises."""
+        name = payload["print"]["command"]
+        try:
+            ack = self.request(payload, timeout=timeout, wait_for=lambda d:
+                               d.get("print", {}).get("command") == name)
+        except TimeoutError:
+            ack = None  # some firmware doesn't echo; the caller checks the next report
+        echo = (ack or {}).get("print", {})
+        if str(echo.get("result", "success")).lower() != "success":
+            raise RuntimeError(f"printer refused {name}: {echo.get('result')} "
+                               f"{echo.get('reason', '')}".strip())
+        return echo
+
+    def load_filament(self, slot: int | None = None, external: bool = False) -> dict:
+        """Feed an AMS tray (index, AMS 1 slot 1 = 0) or the external spool to the nozzle
+        (Orca StatusPanel::on_ams_load_curr -> MachineObject::command_ams_change_filament).
+        Heats the nozzle and moves filament."""
+        from agentslicer.bridge import ams
+        tray, payload = ams.load_request(self.report(), slot, external)
+        self._command(payload)
+        return {"loading": tray, **summarize(self.report())}
+
+    def unload_filament(self) -> dict:
+        """Pull back the filament that feeds the nozzle (Orca StatusPanel::on_ams_unload).
+        Heats the nozzle and moves filament."""
+        from agentslicer.bridge import ams
+        tray, payload = ams.unload_request(self.report())
+        self._command(payload)
+        return {"unloading": tray, **summarize(self.report())}
+
+    def ams_settings(self, **want) -> dict:
+        """The AMS settings (see ams.settings); the given ones are changed first, as
+        Orca's AMS settings dialog does (ams.settings_requests)."""
+        from agentslicer.bridge import ams
+        now = ams.settings(self.report())
+        requests = ams.settings_requests(now, **want)
+        if not requests:
+            return now
+        for payload in requests:
+            self.request(payload)
+        asked = {k: v for k, v in want.items() if v is not None}
+        for _ in range(4):  # the report follows the command by a few seconds
+            time.sleep(1.5)
+            now = ams.settings(self.report())
+            if all(now.get(k) == v for k, v in asked.items()):
+                break
+        return now
+
+    def k_profiles(self, nozzle) -> list[dict]:
+        """The printer's saved pressure-advance (K) profiles for a nozzle size (Orca
+        MachineObject::command_get_pa_calibration_tab and its extrusion_cali_get reply)."""
+        from agentslicer.bridge import ams
+        reply = self.request(ams.k_profiles_request(nozzle), timeout=10, wait_for=lambda d:
+                             d.get("print", {}).get("command") == "extrusion_cali_get"
+                             and "filaments" in d["print"])
+        return [{"cali_idx": f.get("cali_idx"), "name": f.get("name"),
+                 "filament_id": f.get("filament_id"), "k": float(f.get("k_value") or 0)}
+                for f in (reply or {}).get("print", {}).get("filaments") or []]
 
     def gcode(self, lines: str) -> None:
         """Send raw G-code (Orca MachineObject::publish_gcode). Moves the printer."""
@@ -462,6 +530,19 @@ def _resume(pr: Printer, yes: bool) -> dict:
     return {"error": refusal} if refusal else pr.resume()
 
 
+def _change(pr: Printer, a) -> dict:
+    if not a.yes:
+        return {"error": f"refusing to {a.cmd} filament without --yes (the nozzle heats "
+                         "and filament moves)"}
+    if a.cmd == "unload":
+        return pr.unload_filament()
+    return pr.load_filament(a.slot, a.external)
+
+
+AMS_SETTING_FLAGS = ("read-on-insert", "read-on-power-up", "remaining-estimate", "auto-refill",
+                     "air-print-detect")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--printer", help="name or serial of a printer connected in OrcaSlicer "
@@ -476,6 +557,15 @@ def main() -> int:
     s.add_argument("--yes", action="store_true", help="required: the printer heats and moves")
     sub.add_parser("stop")
     sub.add_parser("clear-error")
+    s = sub.add_parser("load", help="feed a tray or the external spool to the nozzle")
+    s.add_argument("slot", type=int, nargs="?", help="tray index, AMS 1 slot 1 = 0")
+    s.add_argument("--external", action="store_true", help="the external spool")
+    s.add_argument("--yes", action="store_true", help="required: heats and moves filament")
+    s = sub.add_parser("unload", help="pull back the loaded filament")
+    s.add_argument("--yes", action="store_true", help="required: heats and moves filament")
+    s = sub.add_parser("ams-settings", help="show or change the AMS settings")
+    for opt in AMS_SETTING_FLAGS:
+        s.add_argument(f"--{opt}", choices=["on", "off"])
     s = sub.add_parser("print", help="upload a local sliced 3MF and start it")
     s.add_argument("file", type=Path)
     s.add_argument("--plate", type=int, default=1)
@@ -509,6 +599,11 @@ def main() -> int:
             out = pr.stop()
         elif a.cmd == "upload":
             out = pr.upload(a.file)
+        elif a.cmd in ("load", "unload"):
+            out = _change(pr, a)
+        elif a.cmd == "ams-settings":
+            out = pr.ams_settings(**{k: v and v == "on" for k, v in (
+                (o.replace("-", "_"), getattr(a, o.replace("-", "_"))) for o in AMS_SETTING_FLAGS)})
         elif a.cmd == "print":
             out = _print(pr, a)
     except Exception as e:  # report every failure as JSON for agents

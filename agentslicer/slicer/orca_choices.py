@@ -194,6 +194,59 @@ def resolve_machine(caller: str | None = None, cfg: dict | None = None,
     return out
 
 
+def tray_filament(tray: dict, machine_name: str) -> tuple[str | None, str | None, list[str]]:
+    """(profile, None, other matches) for what an AMS tray holds: the filament profile
+    with the tray's filament id that fits the machine preset, a system or library one
+    before the user's own (which share their parent's id), one made for this machine
+    before a generic one. (None, why, []) when there is none here."""
+    fid, label = tray.get("filament_id"), f"{tray.get('type') or 'filament'} ({tray.get('bambu_id') or 'no id'})"
+    if not fid:
+        return None, f"{tray['tray']} has no filament set (see set_ams_filament)", []
+    try:
+        names = orca.filaments_with_id(fid)
+        fits = [n for n in names if orca.compatible("filament", n, machine_name)]
+    except Exception as e:
+        return None, f"could not read the filament profiles ({e})", []
+    if not names:
+        return None, f"no filament profile here for {tray['tray']}'s {label}", []
+    if not fits:
+        return None, (f"{tray['tray']}'s {label} has no profile compatible with "
+                      f"{machine_name!r} (found: {', '.join(names[:5])})"), []
+    made_for = lambda n: machine_name in (orca.profile_value("filament", n, "compatible_printers") or [])
+    fits.sort(key=lambda n: (orca.is_user_preset("filament", n), not made_for(n)))
+    return fits[0], None, fits[1:]
+
+
+def printer_filaments(printer: dict | None, machine_name: str) -> dict | None:
+    """The `used` entry for slicing with what the printer has loaded, or {"skipped": why}.
+    One filament: the tray feeding the nozzle now when the printer says which, else the
+    first loaded tray (lowest AMS slot, the external spool last). printer: resolve_machine's
+    dict plus "trays" (ams.printer_trays, each with "tray" = its name) and "current"
+    (the tray index feeding the nozzle, or None). None when no trays were read."""
+    if not printer or printer.get("trays") is None:
+        return None
+    trays = printer["trays"]
+    if not trays:
+        return {"skipped": f"{printer.get('name')}: no filament is loaded"
+                           + (f" ({printer['skipped']})" if printer.get("skipped") else "")}
+    now = next((t for t in trays if t["index"] == printer.get("current")), None)
+    tray = now or trays[0]
+    profile, why, others = tray_filament(tray, machine_name)
+    if profile is None:
+        return {"skipped": f"{printer.get('name')}: {why}"}
+    out = {"value": [profile], "source": "printer", "printer": printer.get("name"),
+           "tray": tray["tray"], "tray_index": tray["index"],
+           "picked_because": "it feeds the nozzle now" if now else
+                             "it is the first loaded tray (the printer doesn't say which one is in use)",
+           "color": "#" + tray["color"][:6] if tray.get("color") else None}
+    if others:
+        out["also_matching"] = others
+    if len(trays) > 1:
+        out["other_trays"] = [f"{t['tray']}: {t['type']} #{(t.get('color') or '')[:6]}"
+                              for t in trays if t is not tray]
+    return out
+
+
 def resolve_slice(machine_name: str | None = None, process_name: str | None = None,
                   filament_names: list[str] | None = None, bed: str | None = None,
                   cfg: dict | None = None, printer: dict | None = None) -> dict:
@@ -201,12 +254,15 @@ def resolve_slice(machine_name: str | None = None, process_name: str | None = No
     saved process and filament are the ones for the chosen printer preset, and are
     skipped (with the reason in orca_skipped) when missing here or not compatible
     with it. Only slot 1's filament is taken from Orca: its other slots belong to
-    the project that was open, not to this model. printer: see resolve_machine."""
+    the project that was open, not to this model. printer: see resolve_machine; when
+    it also carries the printer's loaded trays and no filaments are given, the filament
+    is the one loaded there (printer_filaments), ranking before Orca's saved choice."""
     cfg = load() if cfg is None else cfg
     m = resolve_machine(machine_name, cfg, printer)
     name = m["value"]
     p_saved = process(cfg, name)
     f_saved = (filaments(cfg, name) or [None])[0]
+    loaded = None if filament_names else printer_filaments(printer, name)
     used = {
         "machine": m,
         "nozzle": {"value": _nozzle(name), "source": m["source"]},
@@ -218,6 +274,13 @@ def resolve_slice(machine_name: str | None = None, process_name: str | None = No
                              f_saved and _unusable("filament", f_saved, name)),
         "bed_type": _choose(bed, bed_type(cfg, name), BED_TYPE),
     }
+    if loaded and "value" in loaded:
+        color = loaded.pop("color")
+        used["filaments"] = loaded
+        if color:  # the tray's colour, so AMS matching finds the same tray again
+            used["filament_colors"] = {"value": [color], "source": "printer"}
+    elif loaded:
+        used["filaments"]["printer_skipped"] = loaded["skipped"]
     return used
 
 
