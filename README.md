@@ -57,6 +57,7 @@ Mount your OrcaSlicer config folder (above: Linux path; macOS `~/Library/Applica
 
 ```sh
 uv run agentslicer              # the MCP server, from this checkout
+uv run --with pytest pytest tests  # fast checks: no Orca slice, no printer
 uv run python scripts/smoke.py  # printer-free end-to-end check
 claude plugin validate .
 ```
@@ -82,7 +83,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`) |
 | `stop_print` / `clear_error` | Cancel a print / dismiss its error |
 | `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
-| `check_progress` | Camera frame next to a render of what should be printed by the current layer |
+| `check_progress` | Camera frame next to a render of what should be printed by the current layer; the frame alone when the printer is running another job or hasn't reached layer 1 |
 
 ## Notes (verified on P2S, Orca 2.5.3)
 
@@ -91,7 +92,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 - The printer moves uploaded files to `/cache` after a print; `start_print` uploads every time.
 - Print options `auto_bed_leveling`, `extrude_cali_flag`, `nozzle_offset_cali` take 0/1/2 = off/on/auto (Orca `PrintOption::getValueInt`). Wire format reference: `agentslicer/bridge/fixtures/orca-project_file-p2s.json`.
 - Nothing Orca-version-specific lives in the repo. `agentslicer/slicer/opc.py` reads Orca's preset caches (`PresetCacheFormat.cpp`'s format) and unpacks them into the JSON tree the CLI resolves `inherits` against; it is rebuilt whenever Orca's caches change. `agentslicer/slicer/catalog.py` parses the installed version's `PrintConfig.cpp`, `Tab.cpp` (and `PublishSettings.cpp` where present), downloaded over HTTPS. A release without a source tag (nightly) only loses `find_settings`. If a newer Orca yields 10% fewer settings than the last version, `find_settings` warns that the parser may need updating.
-- Plate layout: Orca's CLI arrange moves what doesn't fit to another plate. `arrange="pack"` and `placements` instead transform the meshes here (`agentslicer/slicer/layout.py`: STL/OBJ/3MF, one part per 3MF object) and slice them with `--arrange 0`, which keeps every object where it is. A 3MF's process settings are kept; its per-object settings and paint are not.
+- Plate layout: Orca's CLI arrange moves what doesn't fit to another plate. `arrange="pack"` and `placements` instead transform the meshes here (`agentslicer/slicer/layout.py`: STL/OBJ/3MF, one part per 3MF object) and slice them with `--arrange 0`, which keeps every object where it is. A 3MF's process settings are kept; its per-object settings and paint are not. Modifiers and support blockers or enforcers are dropped and listed in `layout_warnings`; a 3MF with a negative part is refused, since dropping it would change the shape (use `arrange="orca"` or `"off"`).
 - Setting overrides go to the CLI as `--key=value`; a bare `--enable-support 1` makes Orca read `1` as an input file.
 - Previews are drawn from the G-code's own `; FEATURE:` / `; CHANGE_LAYER` annotations (`agentslicer/render/`), no GPU needed.
 - Verified end to end on the P2S (2026-11-29): Orca slice → monitor → start_print → step, layer, frame and finish events → check_progress mid-print.

@@ -320,10 +320,13 @@ def job_name(file: Path | str) -> str:
 
 def same_job(file: Path | str, printer_job: str | None) -> bool | None:
     """Whether the printer's reported job (subtask_name) is this file; None when the
-    printer reports no job name, so it can't be told."""
+    printer reports no job name, so it can't be told. Whether printers shorten long
+    names is not verified, hence the prefix rule."""
     if not (printer_job or "").strip():
         return None
-    return job_name(printer_job.strip()) == job_name(file)
+    have, want = job_name(printer_job.strip()), job_name(file)
+    # a printer may cut a long name short; a 16+ character prefix still identifies it
+    return have == want or (len(have) >= 16 and want.startswith(have))
 
 
 def summarize(report: dict) -> dict:

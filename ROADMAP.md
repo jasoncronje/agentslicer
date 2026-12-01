@@ -12,10 +12,11 @@ Ranking rule: things that can ruin or mis-start a print come first, then the own
 
 ## Tier 1: can ruin or mis-start a print
 
-Fix these before adding features.
+Fix these before adding features. All five were built on 2026-11-30; see each item's status.
 
 ### 1. `start_print` doesn't check the file matches the printer
 
+- **Status:** done, merged 2026-11-30 (`1d29ff6`). Checked against a live P2S status and real sliced files; no real print started through it yet.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `start_print`
 - **Problem:** the sliced file's printer model and nozzle size are never compared with the real printer. A file sliced for a P2S with a 0.4 mm nozzle is sent to whichever Bambu printer is selected. Orca blocks this in its Print dialog.
@@ -23,6 +24,7 @@ Fix these before adding features.
 
 ### 2. `start_print` starts even when AMS matching has warnings
 
+- **Status:** done, merged 2026-11-30 (`1d29ff6`). Override with `accept_ams_warnings=true` or by passing `ams_slots`.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `start_print`; `agentslicer/bridge/ams.py`, `plan`
 - **Problem:** the print is refused only when no spool of the right material is loaded. A colour far from the file's, two file colours mapped to one spool, or a spool under 10% all start the print, and the warning only arrives in the result. Orca's matching does the same mapping, but it shows it to the user before printing.
@@ -30,6 +32,7 @@ Fix these before adding features.
 
 ### 3. Negative and modifier parts print as solid plastic with `pack` or `placements`
 
+- **Status:** done, merged 2026-11-30 (`176172d`). Tested with synthetic 3MFs only; a real 3MF with a negative part is still to be added to the smoke test.
 - **Type:** bug
 - **Where:** `agentslicer/slicer/layout.py`, `_read_3mf` (the `components` loop)
 - **Problem:** every component of a 3MF object is merged into one mesh. Orca and Bambu Studio store negative parts, modifiers, support blockers and enforcers as components, with their type in `Metadata/model_settings.config` (`subtype`). They all become printed geometry.
@@ -37,6 +40,7 @@ Fix these before adding features.
 
 ### 4. A project 3MF's settings can silently override the chosen process profile
 
+- **Status:** done, merged 2026-11-30 (`42d75d4`). Uses `different_settings_to_system`, then a diff against a known base, else applies nothing and says so.
 - **Type:** bug
 - **Where:** `agentslicer/slicer/orca.py`, `project_process_settings`
 - **Problem:** the maker's changes are found by comparing against the profile the file names. When that profile isn't a Bambu system profile (a custom preset, or another brand's printer), there is nothing to compare with, so every Strength, Support and layer-height value in the file is carried over. Asking for 0.12 mm Fine can produce the file's 0.20 mm.
@@ -44,6 +48,7 @@ Fix these before adding features.
 
 ### 5. `check_progress` can compare the camera against the wrong file
 
+- **Status:** done, merged 2026-11-30 (`997b2a5`). Whether printers shorten long job names is not verified; a 16+ character prefix is accepted.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `check_progress`; `agentslicer/slicer/orca.py`, `slice_models`
 - **Problem:** it never checks that the printer is printing the file it was given. The sliced file is also named after the first model and overwritten on every slice, so re-slicing a model mid-print replaces the toolpaths being compared.
@@ -132,6 +137,7 @@ Fix these before adding features.
 
 ### 12. Printer tools likely fail on Windows
 
+- **Status:** done, fixed 2026-11-30 (`63e55b4`). Not run on Windows.
 - **Type:** bug (checked against Orca's source, not run on Windows)
 - **Where:** `agentslicer/bridge/orca_printers.py`, `_load`
 - **Problem:** on Windows, Orca appends a `# MD5 checksum ...` line to `OrcaSlicer.conf`. The plain `json.loads` rejects it, so every printer tool errors. CI doesn't catch it because the smoke test uses no printer.
@@ -145,6 +151,7 @@ Fix these before adding features.
 
 ### 14. Parallel slices collide
 
+- **Status:** done, merged 2026-11-30 (`997b2a5`): one scratch folder per slice, unique output names, `sliced/` pruned to the 50 newest.
 - **Type:** bug
 - **Where:** `agentslicer/server.py` (`WORK / "sliced"`, `WORK / "placed"`), `agentslicer/slicer/orca.py` (`orca.log`), `agentslicer/slicer/layout.py` (`write_placed` deletes every `*.stl`)
 - **Problem:** two `slice` calls at once share one output folder, one log file and one `placed` folder that is wiped on each call. Agents do call tools in parallel.
@@ -166,6 +173,7 @@ Fix these before adding features.
 
 ### 17. The CLI's `print` skips AMS matching
 
+- **Status:** done, merged 2026-11-30 (`1d29ff6`), with `--accept-ams-warnings`.
 - **Type:** bug
 - **Where:** `agentslicer/bridge/bambu.py`, `main`
 - **Problem:** `agentslicer-printer print` without `--ams-mapping` sends AMS on with an empty mapping. The MCP tool plans the mapping; the CLI doesn't.
@@ -260,7 +268,7 @@ Each is small; batch them.
 - **Idle step reads "unknown (255)"** (*unverified*): some Bambu firmware reports `stg_cur` 255 when idle. Treat it as no step. `agentslicer/bridge/bambu.py`, `summarize`.
 - **Manual `ams_slots` on an AMS HT:** the fallback `ams_mapping2` uses `slot // 4`, which is wrong for tray indexes from 128. `agentslicer/bridge/bambu.py`, `start_print`.
 - **`external_spool=true` sends empty mappings** (*unverified*): the planned path sends `-1` and `{255, 0}` for the external spool; the flag sends `[]`. Make them the same.
-- **3MF units and non-printable items ignored:** a 3MF in inches or metres is read as mm, and items marked `printable="0"` are placed. `agentslicer/slicer/layout.py`, `_read_3mf`.
+- **Done (`176172d`):** ~~3MF units and non-printable items ignored~~: units are honoured and `printable=\"0\"` items skipped.
 - **Slice timeout and bad zip give raw errors:** `subprocess.TimeoutExpired` and `zipfile.BadZipFile` aren't in `_readable`'s list. `agentslicer/server.py`.
 - **`check_progress` image name is reused:** the same path is rewritten for the same layer, against the rule that a shown image never changes. Before layer 1 it also shows layer 1 as expected.
 - **Uploads pile up on the printer:** every `start_print` uploads again and nothing is removed from the printer's storage.

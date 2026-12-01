@@ -102,3 +102,11 @@ def test_write_placed_leaves_existing_stls(tmp_path):
                                 [{"x": 50, "y": 60, "rotation": 0}], tmp_path)
     assert [p.name for p in paths] == ["wedge.stl"] and paths[0].exists()
     assert earlier.read_bytes() == b"someone else's part"
+
+
+def test_same_job_accepts_a_shortened_printer_name():
+    from agentslicer.bridge import bambu
+    f = "bracket-20261130-171142-56e8.gcode.3mf"
+    assert bambu.same_job(f, "bracket-20261130-17") is True
+    assert bambu.same_job(f, "bracket") is False          # too short to identify it
+    assert bambu.same_job(f, "bracket-20261201-090000-aaaa") is False

@@ -36,7 +36,10 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    you got from `find_settings`; an unknown key fails the slice. For a project
    `.3mf` (MakerWorld downloads), the maker's own print settings (supports,
    walls, infill, seam...) are kept by default and listed in `kept_from_model`:
-   tell the user, and don't drop them unless asked.
+   tell the user, and don't drop them unless asked. A `kept_note` without
+   `kept_from_model` means the file's base profile is unknown here, so none of
+   its settings were applied: tell the user. Every slice writes a new, uniquely
+   named file; always use the `file` the slice returned.
 4. **Show the user the previews.** `slice` returns an iso preview of the
    toolpaths (`preview_image`) and a plate view of the whole bed with each part
    labelled where it sits (`plate_image`). Always put both in your reply as
@@ -51,6 +54,10 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    the bed size and each part's footprint, then
    `slice(models, placements=[{"x", "y", "rotation"}, ...])`, one entry per
    part in `plate_layout`'s order. `arrange="off"` keeps a 3MF's own layout.
+   With `pack` or `placements`, a 3MF's modifiers and support blockers or
+   enforcers are not kept (listed in `layout_warnings`: tell the user), and a
+   3MF with a negative part is refused: slice it with `arrange="orca"` or
+   `"off"` instead.
    Check the plate view before printing.
 6. **Supports.** Never tell the user a part "doesn't need support" from
    overhang counts in `analyze_print`; they can't show that. Orca's own check is
@@ -120,5 +127,7 @@ support_top_z_distance, support_interface_spacing.
   saved camera frames since you last looked.
 - `check_progress` returns the live camera frame next to a render of what the
   print should look like at the current layer, from the same viewpoint: compare
-  them to spot failures.
+  them to spot failures. Pass the file the print was started from. If the
+  printer is running a different job (`file_matches: false`) or hasn't reached
+  layer 1, you get the camera frame only: say so, don't judge the print from it.
 - Errors come with `error_text`; explain it in plain words and suggest the fix.
