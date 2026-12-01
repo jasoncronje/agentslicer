@@ -2,6 +2,7 @@
 
 Uses the slicer's own annotations: `; CHANGE_LAYER` + `; Z_HEIGHT:` for layers
 and `; FEATURE:` for what each move is (Outer wall, Bridge, Support, ...).
+The filament of a move is the last `T<n>` tool change before it.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ from pathlib import Path
 import numpy as np
 
 _WORD = re.compile(r"([XYZEFIJR])(-?\d*\.?\d+)")
+# Bambu firmware also uses T for other things: T255 / T65535 unload, T1000 and up
+# pick a virtual tool. Only numbers below this are filament slots.
+MAX_FILAMENTS = 255
 
 
 @dataclass
@@ -24,6 +28,7 @@ class Toolpath:
     layer: np.ndarray          # (n,) layer index (0-based)
     extrude: np.ndarray        # (n,) bool, True = extruding move
     e: np.ndarray              # (n,) filament length extruded (mm)
+    filament: np.ndarray       # (n,) filament slot (0-based: T0 = 0)
     features: list[str]
     layer_z: list[float]
     seams: list[tuple[int, float, float, float]] = field(default_factory=list)  # layer, x, y, z
@@ -57,7 +62,8 @@ def parse(text: str) -> Toolpath:
     features: list[str] = []
     fidx: dict[str, int] = {}
     layer_z: list[float] = []
-    segs, feats, layers, extr, elen = [], [], [], [], []
+    segs, feats, layers, extr, elen, fils = [], [], [], [], [], []
+    filament = 0  # until the start G-code's first T<n>
     seams = []
     x = y = z = 0.0
     absolute, rel_e = True, True
@@ -137,12 +143,15 @@ def parse(text: str) -> Toolpath:
                     layers.append(layer)
                     extr.append(is_ext)
                     elen.append(de / n if is_ext else 0.0)
+                    fils.append(filament)
                     px, py, pz = qx, qy, qz
             x, y, z = nx, ny, nz
+        elif cmd[0] == "T" and cmd[1:].isdigit() and int(cmd[1:]) < MAX_FILAMENTS:
+            filament = int(cmd[1:])
     return Toolpath(np.array(segs, dtype=np.float32).reshape(-1, 6),
                     np.array(feats, dtype=np.int16), np.array(layers, dtype=np.int32),
                     np.array(extr, dtype=bool), np.array(elen, dtype=np.float32),
-                    features, layer_z, seams)
+                    np.array(fils, dtype=np.int16), features, layer_z, seams)
 
 
 def load(path: Path, plate: int = 1) -> Toolpath:

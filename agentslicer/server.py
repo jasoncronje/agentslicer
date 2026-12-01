@@ -26,6 +26,7 @@ from agentslicer.bridge import orca_printers
 from agentslicer.bridge.bambu import (Printer, job_name, pause_refusal, resume_refusal,
                                       same_job, summarize)
 from agentslicer.bridge.monitor import Monitor
+from agentslicer.render import filaments as rfilaments
 from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
 from agentslicer.slicer import layout
@@ -360,7 +361,8 @@ def _plate_warning(result: dict) -> str | None:
 
 def _slice_previews(result: dict) -> list:
     """Render a slice's pictures and record their paths in result: an iso preview of
-    the first plate and a plate view of every plate, up to MAX_PLATE_IMAGES."""
+    the first plate (and one coloured by filament when it prints in several) and a
+    plate view of every plate, up to MAX_PLATE_IMAGES."""
     file = Path(result["file"])
     plates = [p["plate"] for p in result.get("plates_detail", [])] or [result.get("plate", 1)]
     shown, errors, plate_images = plates[:MAX_PLATE_IMAGES], [], {}
@@ -375,6 +377,13 @@ def _slice_previews(result: dict) -> list:
             plate_images[n] = _render_preview(file, "plate", plate=n)[0]
         except Exception as e:
             errors.append(f"plate {n}: {e}")
+    by_filament = None
+    if iso and len(result.get("filaments") or []) > 1:
+        try:
+            by_filament, _ = _render_preview(file, "iso", plate=shown[0], color_by="filament")
+            result["filament_preview_image"] = str(by_filament)
+        except Exception as e:
+            errors.append(f"by filament: {e}")
     if plate_images:
         result["plate_image"] = str(next(iter(plate_images.values())))
     if len(plates) > 1:
@@ -386,9 +395,9 @@ def _slice_previews(result: dict) -> list:
             f"{', '.join(str(n) for n in plates[len(shown):])}.")
     if errors:
         result["preview_error"] = "; ".join(errors)
-    paths = ([iso] if iso else []) + list(plate_images.values())
+    paths = [p for p in (iso, by_filament) if p] + list(plate_images.values())
     if paths:
-        labels = (["preview"] if iso else []) + [
+        labels = (["preview"] if iso else []) + (["by filament"] if by_filament else []) + [
             f"plate {n}" if len(plates) > 1 else "plate" for n in plate_images]
         result["show_user"] = (
             f"Show {'both' if len(paths) == 2 else 'all'} previews to the user: "
@@ -446,20 +455,24 @@ def plate_layout(models: list[str], machine: str | None = None,
 
 
 def _render_preview(file: Path, view: str, layer: int | None = None, plate: int = 1,
-                    highlight: list[str] | None = None, internal: bool = False):
+                    highlight: list[str] | None = None, internal: bool = False,
+                    color_by: str = "feature"):
     """Render to WORK/previews; returns (png path, render info with 1-based layer)."""
     tp = rgcode.load(file, plate)
+    by = dict(color_by=color_by,
+              filaments=rfilaments.read(file, plate) if color_by == "filament" else None)
+    tag = "-filament" if color_by == "filament" else ""
     if view == "plate":
         out = (WORK / "previews" / f"{file.name.removesuffix('.gcode.3mf').removesuffix('.3mf')}"
-               f"-plate{plate}-{time.strftime('%Y%m%d-%H%M%S')}.png")
+               f"-plate{plate}{tag}-{time.strftime('%Y%m%d-%H%M%S')}.png")
         bed, objects, plates = _plate_meta(file, plate)
-        return out, rpreview.render_plate(tp, out, bed, objects, plate, plates)
+        return out, rpreview.render_plate(tp, out, bed, objects, plate, plates, **by)
     # unique per render, so an image already shown in a chat never changes underneath it
     name = file.name.removesuffix(".gcode.3mf").removesuffix(".3mf")
-    out = (WORK / "previews" / f"{name}-{view}{'-' + str(layer) if layer else ''}"
+    out = (WORK / "previews" / f"{name}-{view}{'-' + str(layer) if layer else ''}{tag}"
            f"-{time.strftime('%Y%m%d-%H%M%S')}.png")
     info = rpreview.render(tp, out, view=view, layer=(layer - 1) if layer else None,
-                           highlight=highlight, internal=internal)
+                           highlight=highlight, internal=internal, **by)
     if info.get("layer") is not None:
         info["layer"] += 1
     return out, info
@@ -497,24 +510,38 @@ def sliced_info(file: str, plate: int | None = None) -> dict:
 def analyze_print(file: str, plate: int = 1) -> dict:
     """Toolpath analysis of a sliced .gcode.3mf: layer count, path length and filament
     per feature, which layers have bridges / overhang walls / supports (1-based), first
-    layer footprint and seam count. Use it to pick layers worth a preview."""
-    return rpreview.analyze(rgcode.load(Path(file), plate))
+    layer footprint and seam count. Use it to pick layers worth a preview.
+
+    filaments lists every filament that prints something: slot, type, colour, path
+    length, filament_mm and filament_g (null when the file gives no density). It counts
+    printed moves only, not what is purged at a change. filament_changes is how often
+    the print switches filament, and filament_change_layers the layers where it does
+    (1-based ranges). A single-colour print has one filament and 0 changes."""
+    file = Path(file)
+    return rpreview.analyze(rgcode.load(file, plate), rfilaments.read(file, plate))
 
 
 @mcp.tool(annotations=READ)
 @_readable
 def preview(file: str, view: str = "iso", layer: int | None = None,
             highlight: list[str] | None = None, internal: bool = False,
-            plate: int = 1) -> list:
+            plate: int = 1, color_by: str = "feature") -> list:
     """Render the sliced toolpaths of a .gcode.3mf as an image, coloured by feature.
 
     view: iso | top | front | layer | plate. layer: 1-based layer number for view=layer
     (seams are marked as white dots). plate: the whole bed from above with each part
     labelled where it sits (use it to check a layout or which parts landed on a plate). highlight: feature names to show in colour on top of a grey
     model, e.g. ["Bridge", "Overhang wall", "Support"]. internal: also draw infill and
-    inner walls in 3D views. The image is also saved at the returned `image` path;
-    show it to the user (e.g. a Markdown image) whenever you discuss the slice."""
-    out, info = _render_preview(Path(file), view, layer, plate, highlight, internal)
+    inner walls in 3D views. color_by: "feature" (default) or "filament", which draws
+    every move (supports and prime tower too) in its filament's real colour with a
+    legend of slot, material and colour: use it to check which colour prints where in
+    a multi-colour print. filaments_shown lists them; a `note` there says when a colour
+    is drawn differently (a dark one lightened to show on the dark background, or one
+    shifted because two slots have the same colour). With highlight, only the
+    highlighted features keep their filament colour. The image is also saved at the
+    returned `image` path; show it to the user (e.g. a Markdown image) whenever you
+    discuss the slice."""
+    out, info = _render_preview(Path(file), view, layer, plate, highlight, internal, color_by)
     info["image"] = str(out)
     info["show_user"] = f"Show it to the user: ![preview]({out})"
     return [Image(path=out), json.dumps(info)]

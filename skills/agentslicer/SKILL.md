@@ -91,7 +91,9 @@ there; that one is the default for every tool. With more than one:
    labelled where it sits (`plate_image`). Always put both in your reply as
    Markdown images with their absolute paths, e.g. `![plate](/abs/path.png)`,
    so the user sees what will print before deciding. Do the same for any
-   `preview` you discuss.
+   `preview` you discuss. For a multi-colour print also show the by-filament
+   preview (`filament_preview_image` from `slice`, or
+   `preview(color_by="filament")`), so the user can check which colour prints where.
 5. **Plate layout.** Several parts are arranged by Orca by default. If `slice`
    returns `plate_warning`, the file has more than one plate (Orca put some
    parts on plate 2+, or the project has several plates). Each plate is a

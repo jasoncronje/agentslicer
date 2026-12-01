@@ -6,6 +6,8 @@ Views:
   front  looking from the front (-Y)
   layer  one layer, top-down, with seams marked
   plate  the whole bed from above, with every part labelled where it sits
+
+color_by="filament" draws each move in its filament's colour instead of its feature's.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import numpy as np  # noqa: E402
 from matplotlib.collections import LineCollection  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
+from . import filaments as fmod  # noqa: E402
 from .gcode import Toolpath, load  # noqa: E402
 
 # Feature colours (chosen for contrast; risky features are warm and bright).
@@ -47,11 +50,38 @@ DEFAULT = "#b0b0b0"
 HIDDEN = {"Start", "Custom"}  # purge line, start/end G-code
 # Inside the part; hidden in 3D views unless internal=True so the shape reads clearly.
 INTERNAL = {"Inner wall", "Sparse infill", "Internal solid infill", "Internal Bridge", "Gap infill"}
-BG = "#1e1f22"
+BG = fmod.BG
+GREY = "#55575c"  # everything that is not highlighted
 
 
 def _color(name: str) -> str:
     return COLORS.get(name, DEFAULT)
+
+
+def _by_filament(color_by: str) -> bool:
+    if color_by not in ("feature", "filament"):
+        raise ValueError(f"color_by must be 'feature' or 'filament', not {color_by!r}")
+    return color_by == "filament"
+
+
+def _filament_colors(tp: Toolpath, idx: np.ndarray, lit: np.ndarray, filaments: list[dict] | None):
+    """Per-segment colours by filament for the segments idx, and how each filament that
+    has a lit segment is shown (filaments.display)."""
+    fil = tp.filament[idx]
+    shown = fmod.display(filaments or [], np.unique(fil[lit]).tolist())
+    lut = np.full(int(fil.max()) + 1, GREY, dtype=object)
+    for i, d in shown.items():
+        lut[i] = d["shown_as"]
+    return lut[fil], shown
+
+
+def _filament_handles(shown: dict[int, dict]) -> list:
+    return [Line2D([], [], color=d["shown_as"], lw=4, label=d["label"]) for d in shown.values()]
+
+
+def _shown_info(shown: dict[int, dict]) -> list[dict]:
+    return [{k: d[k] for k in ("slot", "type", "color", "shown_as", "note")}
+            for d in shown.values()]
 
 
 def _select(tp: Toolpath, layers: tuple[int, int] | None, internal: bool = True):
@@ -155,11 +185,14 @@ def render_camera(tp: Toolpath, out: Path, upto_layer: int | None = None,
 
 def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
            highlight: list[str] | None = None, internal: bool = False, size: int = 1100,
-           upto_layer: int | None = None) -> dict:
+           upto_layer: int | None = None, color_by: str = "feature",
+           filaments: list[dict] | None = None) -> dict:
     """Draw toolpaths to `out` (PNG). layer is 0-based. highlight: features drawn in
     colour on top, rest grey. internal: also draw infill/inner walls in 3D views.
     upto_layer (0-based): 3D views show only layers up to this one, i.e. what should
-    be on the bed at that point of the print."""
+    be on the bed at that point of the print. color_by="filament": colour each move by
+    its filament, with the colours in filaments (filaments.read) and a slot legend."""
+    by_filament = _by_filament(color_by)
     if view == "layer":
         if layer is None:
             raise ValueError("view=layer needs a layer number")
@@ -182,14 +215,18 @@ def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
     lines, idx = lines[order], idx[order]
 
     feats = tp.feature[idx]
-    cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
-    colors = list(cols[feats])
-    if highlight:
-        hl = {i for i, f in enumerate(tp.features) if f in highlight}
-        colors = [c if f in hl else "#55575c" for c, f in zip(colors, feats)]
+    lit = np.isin(feats, hl_ids) if highlight else np.ones(len(idx), dtype=bool)
+    shown_filaments = {}
+    if by_filament:
+        colors, shown_filaments = _filament_colors(tp, idx, lit, filaments)
+    else:
+        cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
+        colors = cols[feats]
+    colors = list(np.where(lit, colors, GREY))
     if view == "iso":  # light shading by height so layers read as a solid
         z = tp.seg[idx, 2]
-        shade = 0.55 + 0.45 * (z - z.min()) / max(1e-6, float(np.ptp(z)))
+        low = 0.7 if by_filament else 0.55  # keep a filament's colour recognisable
+        shade = low + (1 - low) * (z - z.min()) / max(1e-6, float(np.ptp(z)))
         colors = [_shade(c, s) for c, s in zip(colors, shade)]
 
     fig = plt.figure(figsize=(size / 100, size / 100), dpi=100, facecolor=BG)
@@ -212,16 +249,18 @@ def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
     shown = sorted({tp.features[f] for f in set(feats.tolist())})
     if highlight:
         shown = [f for f in shown if f in highlight]
-    handles = [Line2D([], [], color=_color(f), lw=4, label=f) for f in shown]
+    handles = (_filament_handles(shown_filaments) if by_filament
+               else [Line2D([], [], color=_color(f), lw=4, label=f) for f in shown])
     if seams:
         handles.append(Line2D([], [], marker="o", ls="", markerfacecolor="#ffffff",
                               markeredgecolor="#000000", label="seam"))
-    fig.legend(handles=handles, loc="lower center", ncol=min(5, len(handles)), frameon=False,
-               labelcolor="#e6e6e6", fontsize=10)
+    fig.legend(handles=handles, loc="lower center", frameon=False, labelcolor="#e6e6e6",
+               ncol=min(2 if by_filament else 5, len(handles)), fontsize=10)
+    title_extra = " by filament" if by_filament else ""
+    if by_filament and highlight:
+        title_extra += f", only {', '.join(shown)}"
     if upto_layer is not None and view != "layer":
-        title_extra = f" up to layer {upto_layer + 1} of {len(tp.layer_z)}"
-    else:
-        title_extra = ""
+        title_extra += f" up to layer {upto_layer + 1} of {len(tp.layer_z)}"
     title = {"iso": "Toolpaths (iso)", "top": "Toolpaths (top)", "front": "Toolpaths (front)",
              "layer": f"Layer {layer + 1 if layer is not None else ''} of {len(tp.layer_z)}"
                       + (f"  z={tp.layer_z[layer]:.2f} mm" if layer is not None else "")}[view]
@@ -229,23 +268,33 @@ def render(tp: Toolpath, out: Path, view: str = "iso", layer: int | None = None,
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, facecolor=BG)
     plt.close(fig)
-    return {"image": str(out), "view": view, "layer": layer, "features_shown": shown,
-            "seams_on_layer": len(seams) if view == "layer" else None}
+    info = {"image": str(out), "view": view, "layer": layer, "features_shown": shown,
+            "seams_on_layer": len(seams) if view == "layer" else None, "color_by": color_by}
+    if by_filament:
+        info["filaments_shown"] = _shown_info(shown_filaments)
+    return info
 
 
 def render_plate(tp: Toolpath, out: Path, bed: dict, objects: list[dict] | None = None,
-                 plate: int = 1, plates: int = 1, size: int = 1100) -> dict:
+                 plate: int = 1, plates: int = 1, size: int = 1100,
+                 color_by: str = "feature", filaments: list[dict] | None = None) -> dict:
     """Top-down view of the whole bed: outline, 32 mm grid, excluded areas, the parts'
     toolpaths, and each object's name at its position (objects: Orca's plate_N.json
-    bbox_objects). bed: slicer.layout.bed()."""
+    bbox_objects). bed: slicer.layout.bed(). color_by="filament" as in render."""
     from matplotlib.patches import Rectangle
 
+    by_filament = _by_filament(color_by)
     keep = _select(tp, None, internal=False)
     idx = np.nonzero(keep)[0]
     lines, depth = _project(tp.seg[idx], "top")
     order = np.argsort(depth)
     lines, idx = lines[order], idx[order]
-    cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
+    shown_filaments = {}
+    if by_filament and idx.size:
+        colors, shown_filaments = _filament_colors(tp, idx, np.ones(len(idx), dtype=bool), filaments)
+    else:
+        cols = np.array([_color(tp.features[f]) for f in range(len(tp.features))], dtype=object)
+        colors = cols[tp.feature[idx]]
 
     (x0, x1), (y0, y1) = bed["x"], bed["y"]
     fig = plt.figure(figsize=(size / 100, size / 100), dpi=100, facecolor=BG)
@@ -260,7 +309,7 @@ def render_plate(tp: Toolpath, out: Path, bed: dict, objects: list[dict] | None 
     for a, b, c, d in bed.get("exclude", []):
         ax.add_patch(Rectangle((a, b), c - a, d - b, facecolor="none", edgecolor="#d62728",
                                hatch="//", lw=1, zorder=0.6))
-    ax.add_collection(LineCollection(lines, colors=list(cols[tp.feature[idx]]), linewidths=0.9,
+    ax.add_collection(LineCollection(lines, colors=list(colors), linewidths=0.9,
                                      capstyle="round", zorder=1))
     for o in objects or []:
         bx0, by0, bx1, by1 = o["bbox"]
@@ -278,11 +327,17 @@ def render_plate(tp: Toolpath, out: Path, bed: dict, objects: list[dict] | None 
         fig.text(0.98, 0.965, f"{plates - 1} more plate(s) in this file", color="#ff6b6b",
                  fontsize=12, va="top", ha="right")
     fig.text(0.02, 0.03, "front of the printer", color="#9a9ca3", fontsize=10)
+    if shown_filaments:
+        fig.legend(handles=_filament_handles(shown_filaments), loc="lower right", frameon=False,
+                   labelcolor="#e6e6e6", ncol=min(2, len(shown_filaments)), fontsize=10)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, facecolor=BG)
     plt.close(fig)
-    return {"image": str(out), "view": "plate", "plate": plate, "plates": plates,
-            "objects": [o["name"] for o in objects or []]}
+    info = {"image": str(out), "view": "plate", "plate": plate, "plates": plates,
+            "objects": [o["name"] for o in objects or []], "color_by": color_by}
+    if by_filament:
+        info["filaments_shown"] = _shown_info(shown_filaments)
+    return info
 
 
 def _shade(hex_color: str, s: float) -> tuple[float, float, float]:
@@ -291,8 +346,33 @@ def _shade(hex_color: str, s: float) -> tuple[float, float, float]:
     return (min(1, r * s), min(1, g * s), min(1, b * s))
 
 
-def analyze(tp: Toolpath) -> dict:
-    """Numbers an agent can reason about: what is printed where, and risky layers."""
+def _per_filament(tp: Toolpath, keep: np.ndarray, length: np.ndarray,
+                  filaments: list[dict] | None) -> list[dict]:
+    """Path length and extruded filament of every filament that prints something."""
+    by_slot = {f["slot"]: f for f in filaments or []}
+    fil, e = tp.filament[keep], tp.e[keep]
+    out = []
+    for i in np.unique(fil).tolist() or [0]:
+        m = fil == i
+        f = by_slot.get(i + 1)
+        mm = float(e[m].sum())
+        g = fmod.grams(mm, f)
+        out.append({"slot": i + 1, "type": f and f["type"], "color": f and f["color"],
+                    "path_m": round(float(length[m].sum()) / 1000, 2),
+                    "filament_mm": round(mm, 1),
+                    "filament_g": None if g is None else round(g, 2)})
+    return out
+
+
+def _filament_changes(tp: Toolpath) -> list[int]:
+    """The layer (0-based) of every switch to another filament between printed moves."""
+    fil, layer = tp.filament[tp.extrude], tp.layer[tp.extrude]
+    return layer[1:][fil[1:] != fil[:-1]].tolist()
+
+
+def analyze(tp: Toolpath, filaments: list[dict] | None = None) -> dict:
+    """Numbers an agent can reason about: what is printed where, and risky layers.
+    filaments (filaments.read) names each slot's type and colour and gives grams."""
     keep = _select(tp, None)
     seg = tp.seg[keep]
     length = np.hypot(seg[:, 3] - seg[:, 0], seg[:, 4] - seg[:, 1])
@@ -317,10 +397,14 @@ def analyze(tp: Toolpath) -> dict:
         ys = np.concatenate([fseg[:, 1], fseg[:, 4]])
         bbox = [round(float(xs.min()), 1), round(float(ys.min()), 1),
                 round(float(xs.max()), 1), round(float(ys.max()), 1)]
+    changes = _filament_changes(tp)
     return {
         "layers": len(tp.layer_z),
         "height_mm": round(max(tp.layer_z) if tp.layer_z else 0.0, 2),
         "features": per,
+        "filaments": _per_filament(tp, keep, length, filaments),
+        "filament_changes": len(changes),
+        "filament_change_layers": _ranges(sorted(set(changes))),
         "bridge_layers": layers_with({"Bridge"}),
         "overhang_wall_layers": layers_with({"Overhang wall"}),
         "support_layers": layers_with({"Support", "Support interface", "Support transition"}),
@@ -330,7 +414,8 @@ def analyze(tp: Toolpath) -> dict:
                 "check them with view=layer. These counts come from the toolpaths and cannot "
                 "show that support is unnecessary: floating islands and steep overhangs need "
                 "no 'Overhang wall' feature to fail. Orca's own check is slice's "
-                "needs_support / orca_warnings.",
+                "needs_support / orca_warnings. filaments counts printed moves only: the "
+                "filament purged at each change is extra (sliced_info has the totals).",
     }
 
 
