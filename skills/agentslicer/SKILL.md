@@ -13,8 +13,8 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 ## Safety rules (never skip)
 
 - Never start a print, or anything that heats or moves the printer
-  (`start_print`, `clear_error` with resume, raw moves), without the user's
-  explicit OK **in this conversation** for this specific job.
+  (`start_print`, `resume_print`), without the user's explicit OK **in this
+  conversation** for this specific job.
 - Before `start_print`: call `camera_frame` and look. The bed must be empty and
   the right plate installed. Tell the user what you saw.
 - Say which printer, file, plate, filament and AMS slots you will use, plus the
@@ -22,8 +22,12 @@ the user must connect it in Orca's Device tab (LAN mode) first.
 - Never pass `accept_ams_warnings=true`, or pass a refused plan back as
   `ams_slots`, on your own: show the user the warnings first and get their OK.
   A wrong-printer or wrong-nozzle refusal has no override: re-slice.
-- `stop_print` is always allowed when the user asks or something is clearly
-  wrong (spaghetti, detached part, crash); say what you saw.
+- `pause_print` and `stop_print` are always allowed. Not sure what you see:
+  `pause_print`, show the user the camera frame and ask. Sure something is
+  wrong (spaghetti, detached part, crash), or the user asks: `stop_print`,
+  which cannot be undone. Say what you saw either way.
+- `resume_print` only with the user's OK for this paused print
+  (`user_confirmed=true`), after they have seen why it was paused.
 
 ## Slicing workflow
 
@@ -66,8 +70,8 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    just print it: tell the user, then re-slice with
    `overrides={"enable_support": "1"}` (or re-orient) and show the new preview.
    Also read every `orca_warnings` entry and pass it on.
-7. Check the result: `analyze_print` (overhangs, bridges, thin walls, first
-   layer) and `preview` (iso, top, plate, or a single layer). Fix problems with
+7. Check the result: `analyze_print` (bridge, overhang and support layers,
+   first layer footprint, seams) and `preview` (iso, top, plate, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
 8. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%) with the user.
@@ -119,7 +123,11 @@ support_top_z_distance, support_interface_spacing.
   every few minutes while you can (use your environment's scheduling or loop
   feature if it has one). Spaghetti, webbing/stringing between parts, a
   detached or shifted part, or a missing section: `stop_print` and tell the
-  user what you saw.
+  user what you saw. If it only might be one of those (dark or blurry frame,
+  a shadow, something you can't name): `pause_print`, show the user the frame
+  and let them decide between `resume_print` and `stop_print`. Both refuse
+  with a reason when the printer's state doesn't fit (pause needs RUNNING,
+  resume needs PAUSE).
 - If you can't keep checking (your turn is ending, no scheduling), say so
   plainly: "No one is watching this print except the printer's own spaghetti
   detector." Never imply you are watching when you aren't.
@@ -130,4 +138,9 @@ support_top_z_distance, support_interface_spacing.
   them to spot failures. Pass the file the print was started from. If the
   printer is running a different job (`file_matches: false`) or hasn't reached
   layer 1, you get the camera frame only: say so, don't judge the print from it.
-- Errors come with `error_text`; explain it in plain words and suggest the fix.
+- Errors come explained: `error_text` for the print error code, and each
+  entry of `errors` (the printer's HMS messages) has a `level` and a `text`.
+  Explain them in plain words and suggest the fix. A `text` of null means no
+  explanation is known: give the user the `code`, don't guess its meaning.
+- `clear_error` only dismisses the error message; it does not resume a paused
+  print. Use `resume_print` for that.

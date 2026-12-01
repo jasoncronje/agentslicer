@@ -32,7 +32,7 @@ AgentSlicer is built on top of your OrcaSlicer install, not beside it: it uses O
 
 The workflow and safety rules for agents live in [`skills/agentslicer/SKILL.md`](skills/agentslicer/SKILL.md) (`npx skills add jasoncronje/agentslicer` for other agents); the server also sends a short version as MCP instructions.
 
-**Without MCP:** `uvx --from agentslicer agentslicer-printer status|frame|light|upload|print|stop|clear-error`.
+**Without MCP:** `uvx --from agentslicer agentslicer-printer status|frame|light|upload|print|pause|resume|stop|clear-error`.
 
 ## How it uses Orca
 
@@ -77,11 +77,12 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |
 | `plan_ams_mapping` | Which AMS slot each filament prints from (Orca's own matching), with warnings |
 | `set_ams_filament` | Set what an AMS slot or the external spool holds (system or custom filament profile + colour), like Orca's slot editor; RFID spools are read-only |
-| `printer_status` | State, current step, temps, AMS trays, error code + text |
+| `printer_status` | State, current step, temps, AMS trays, the print error code and each HMS message with its text |
 | `camera_frame` | One chamber camera image |
 | `chamber_light` | Light on/off |
 | `start_print` | Upload + start with automatic AMS mapping. Refuses unless `user_confirmed=true`, when the file was sliced for another printer model or nozzle size, and when the AMS plan has warnings (pass the plan back as `ams_slots` or set `accept_ams_warnings=true`) |
-| `stop_print` / `clear_error` | Cancel a print / dismiss its error |
+| `pause_print` / `resume_print` | Pause the running print / continue a paused one. Resume refuses unless `user_confirmed=true`; both refuse when the printer's state doesn't fit |
+| `stop_print` / `clear_error` | Cancel a print (cannot be resumed) / dismiss its error |
 | `start_monitoring` / `monitor_events` / `stop_monitoring` | Background watcher: state/step/layer/error events, camera frames every N layers, on pause, fail and finish |
 | `check_progress` | Camera frame next to a render of what should be printed by the current layer; the frame alone when the printer is running another job or hasn't reached layer 1 |
 
@@ -98,7 +99,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 - Verified end to end on the P2S (2026-11-29): Orca slice → monitor → start_print → step, layer, frame and finish events → check_progress mid-print.
 - `check_progress` renders through a calibrated model of the P2S chamber camera (`agentslicer/render/cameras/p2s.json`): Kannala-Brandt fisheye, ~117° horizontal FOV, 0.37 px rms over 5 bed heights. Recalibrate: print test/camera_calib_plate.stl, run `uv run python -m agentslicer.render.capture_calib DIR` (moves the bed), then `uv run --extra calib python -m agentslicer.render.calibrate DIR`.
 - AMS mapping is a port of Orca's `DevMappingUtil::ams_filament_mapping`: material type must match, then the closest colour by Orca's colour distance (which feeds 0-255 values into a 0-1 formula; kept so picks match Orca's Print dialog), ties to the same filament id. Pass `filament_colors` to `slice` so the file's colours match the loaded spools; Orca's default is orange.
-- Step names come from Orca's `get_stage_string`; error texts from Bambu's HMS tables, fetched the way Orca's `HMSQuery` does (only the 3-character model prefix of the serial is sent).
+- Step names come from Orca's `get_stage_string`; error texts from Bambu's HMS tables, fetched the way Orca's `HMSQuery` does (only the 3-character model prefix of the serial is sent). An HMS message's 16-digit code is built from its `attr` and `code` as in Orca's `DevHMSItem::get_long_error_code`.
 
 ## License
 
