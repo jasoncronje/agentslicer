@@ -13,7 +13,9 @@ Commands:
                          sliced for another printer model or nozzle, and an automatic
                          AMS plan with warnings (--ams-mapping, --no-ams or
                          --accept-ams-warnings to go ahead)
-  stop                   stop the current print
+  pause                  pause the running print (resume continues it)
+  resume --yes           continue a paused print (needs --yes: it heats and moves)
+  stop                   stop the current print; it cannot be resumed
   clear-error            dismiss the printer's current print error
 
 Printer: any printer connected in OrcaSlicer (--printer NAME, default: the one
@@ -168,6 +170,16 @@ class Printer:
     def stop(self) -> dict:
         # Same as Orca's MachineObject::command_task_abort
         self.request({"print": {"sequence_id": "0", "command": "stop", "param": ""}})
+        return summarize(self.report())
+
+    def pause(self) -> dict:
+        # Same as Orca's MachineObject::command_task_pause
+        self.request({"print": {"sequence_id": "0", "command": "pause", "param": ""}})
+        return summarize(self.report())
+
+    def resume(self) -> dict:
+        # Same as Orca's MachineObject::command_task_resume. Heats and moves the printer.
+        self.request({"print": {"sequence_id": "0", "command": "resume", "param": ""}})
         return summarize(self.report())
 
     # ---- Camera ----
@@ -329,6 +341,48 @@ def same_job(file: Path | str, printer_job: str | None) -> bool | None:
     return have == want or (len(have) >= 16 and want.startswith(have))
 
 
+def pause_refusal(report: dict) -> str | None:
+    """Why pausing makes no sense now, or None (Orca MachineObject::can_pause)."""
+    state = report.get("print", {}).get("gcode_state")
+    if state != "RUNNING":
+        return (f"not paused: the printer is {state or 'in an unknown state'}; "
+                "only a RUNNING print can be paused")
+    return None
+
+
+def resume_refusal(report: dict) -> str | None:
+    """Why resuming makes no sense now, or None (Orca MachineObject::can_resume and
+    check_resume_condition)."""
+    p = report.get("print", {})
+    state = p.get("gcode_state")
+    if state != "PAUSE":
+        return (f"not resumed: the printer is {state or 'in an unknown state'}; "
+                "only a paused print (PAUSE) can be resumed")
+    # Orca's jobState_ = bits 4-7 of job_attr; above 1 is a laser or cutting job
+    if (int(p.get("job_attr") or 0) >> 4) & 0xF > 1:
+        return "not resumed: this kind of job (such as laser) can only be resumed on the printer"
+    return None
+
+
+# Orca DevHMS.h HMSMessageLevel; anything else is HMS_UNKNOWN (0)
+HMS_LEVELS = {1: "fatal", 2: "serious", 3: "common", 4: "info"}
+
+
+def hms_item(entry: dict) -> dict:
+    """One entry of the report's `hms` list, as Orca reads it (DevHMSItem::parse_hms_info).
+    `code` is the 16-digit key of Bambu's device_hms table, built as in
+    DevHMSItem::get_long_error_code: "%02X%02X%02X00000%1X%04X" of module id, module
+    number, part id (attr's top three bytes; its low byte is left out), level, message."""
+    attr, code = int(entry["attr"]), int(entry["code"])
+    level = code >> 16 if code >> 16 in HMS_LEVELS else 0
+    return {"code": f"{(attr >> 8) & 0xFFFFFF:06X}00000{level:1X}{code & 0xFFFF:04X}",
+            "level": HMS_LEVELS.get(level, "unknown")}
+
+
+def hms_items(hms) -> list[dict]:
+    return [hms_item(e) for e in hms or [] if isinstance(e, dict) and "attr" in e and "code" in e]
+
+
 def summarize(report: dict) -> dict:
     p = report.get("print", {})
     dev = p.get("device") or {}
@@ -361,7 +415,7 @@ def summarize(report: dict) -> dict:
         "chamber_temp": p.get("chamber_temper") or (dev.get("ctc") or {}).get("info", {}).get("temp"),
         "chamber_light": next((l["mode"] for l in lights if l.get("node") == "chamber_light"), None),
         "ams_trays": trays,
-        "errors": p.get("hms") or [],
+        "errors": hms_items(p.get("hms")),
         "print_error": f"{p['print_error']:08X}" if p.get("print_error") else None,
     }
 
@@ -387,6 +441,18 @@ def _print(pr: Printer, a) -> dict:
     return out
 
 
+def _pause(pr: Printer) -> dict:
+    refusal = pause_refusal(pr.report())
+    return {"error": refusal} if refusal else pr.pause()
+
+
+def _resume(pr: Printer, yes: bool) -> dict:
+    if not yes:
+        return {"error": "refusing to resume without --yes (the printer heats and moves)"}
+    refusal = resume_refusal(pr.report())
+    return {"error": refusal} if refusal else pr.resume()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--printer", help="name or serial of a printer connected in OrcaSlicer "
@@ -396,6 +462,9 @@ def main() -> int:
     s = sub.add_parser("frame"); s.add_argument("out", type=Path)
     s = sub.add_parser("light"); s.add_argument("mode", choices=["on", "off"])
     s = sub.add_parser("upload"); s.add_argument("file", type=Path)
+    sub.add_parser("pause")
+    s = sub.add_parser("resume", help="continue a paused print")
+    s.add_argument("--yes", action="store_true", help="required: the printer heats and moves")
     sub.add_parser("stop")
     sub.add_parser("clear-error")
     s = sub.add_parser("print", help="upload a local sliced 3MF and start it")
@@ -423,6 +492,10 @@ def main() -> int:
             out = pr.light(a.mode == "on")
         elif a.cmd == "clear-error":
             out = pr.clear_error()
+        elif a.cmd == "pause":
+            out = _pause(pr)
+        elif a.cmd == "resume":
+            out = _resume(pr, a.yes)
         elif a.cmd == "stop":
             out = pr.stop()
         elif a.cmd == "upload":

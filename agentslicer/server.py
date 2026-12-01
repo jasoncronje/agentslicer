@@ -20,7 +20,8 @@ from mcp.types import ToolAnnotations
 from agentslicer.bridge import ams as amsmap
 from agentslicer.bridge import guards
 from agentslicer.bridge import orca_printers
-from agentslicer.bridge.bambu import Printer, job_name, same_job, summarize
+from agentslicer.bridge.bambu import (Printer, job_name, pause_refusal, resume_refusal,
+                                      same_job, summarize)
 from agentslicer.bridge.monitor import Monitor
 from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
@@ -42,7 +43,10 @@ mcp = MCPServer(
         "overhangs, missing supports) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
-        "Error codes in status are explained in the 'error_text' field."
+        "If you are not sure what the camera shows, pause_print (resume_print continues it, "
+        "with the user's OK); stop_print cannot be undone. "
+        "Errors in status are explained: 'error_text' for the print error code, and a 'text' "
+        "on each entry of 'errors' (the printer's HMS messages); null means no text is known."
     ),
 )
 
@@ -67,19 +71,34 @@ def _printer(name: str | None = None) -> Printer:
     return Printer(*orca_printers.connection(name))
 
 
-def _error_text(code: str | None, serial: str) -> str | None:
-    """Look up an error code in Bambu's HMS tables for this printer family."""
+def _error_text(code: str | None, serial: str, table: str = "device_error") -> str | None:
+    """Look up a code in Bambu's HMS tables for this printer family, as Orca's HMSQuery
+    does: `device_error` for a print_error (_query_error_msg), `device_hms` for the long
+    code of an HMS entry (_query_hms_msg). None when unknown, blank or not available."""
     if not code:
         return None
-    data = _hms_errors(serial[:3])
-    if data is None:
+    try:
+        rows = (_hms_data(serial[:3]) or {})[table]["en"]
+    except (KeyError, TypeError):
         return None
-    return next((e["intro"] for e in data if e.get("ecode") == code), None)
+    return next((e.get("intro") for e in rows if str(e.get("ecode", "")).upper() == code), None) or None
 
 
-def _hms_errors(model: str) -> list | None:
-    """Printer error texts, as Orca's HMSQuery fetches them (query.php?lang=en&d=<model>),
-    cached for a week. Only the 3-character model prefix of the serial is sent."""
+def _explain(status: dict, serial: str) -> dict:
+    """Add the texts to a status summary: error_text, and text on each HMS entry."""
+    status["error_text"] = _error_text(status.get("print_error"), serial)
+    status["errors"] = _with_text(status.get("errors"), serial)
+    return status
+
+
+def _with_text(hms: list | None, serial: str) -> list:
+    return [{**e, "text": _error_text(e.get("code"), serial, "device_hms")} for e in hms or []]
+
+
+def _hms_data(model: str) -> dict | None:
+    """Printer error texts (device_error and device_hms), as Orca's HMSQuery fetches them
+    (query.php?lang=en&d=<model>), cached for a week. Only the 3-character model prefix
+    of the serial is sent."""
     import urllib.request
     path = WORK / "hms" / f"hms_en_{model}.json"
     fresh = path.exists() and time.time() - path.stat().st_mtime < HMS_MAX_AGE
@@ -95,15 +114,13 @@ def _hms_errors(model: str) -> list | None:
         except (OSError, ValueError):
             pass  # offline: use the stale copy if there is one
     try:
-        return json.loads(path.read_text(encoding="utf-8"))["data"]["device_error"]["en"]
+        return json.loads(path.read_text(encoding="utf-8"))["data"]
     except (OSError, KeyError, ValueError):
         return None
 
 
 def _status(pr: Printer) -> dict:
-    s = summarize(pr.report())
-    s["error_text"] = _error_text(s.get("print_error"), pr.serial)
-    return s
+    return _explain(summarize(pr.report()), pr.serial)
 
 
 @mcp.tool(annotations=READ)
@@ -530,7 +547,11 @@ def list_printers() -> dict:
 @mcp.tool(annotations=READ)
 @_readable
 def printer_status(printer: str | None = None) -> dict:
-    """Printer state, current step, progress, temperatures, AMS trays and errors."""
+    """Printer state, current step, progress, temperatures, AMS trays and errors.
+    Errors are explained: `error_text` is the text for `print_error`, and each entry of
+    `errors` (the printer's HMS messages) has `code`, `level` (fatal | serious | common |
+    info | unknown) and `text`. A text is null when Bambu's table has none for the code
+    or the table could not be downloaded."""
     return _status(_printer(printer))
 
 
@@ -617,6 +638,46 @@ def stop_print(printer: str | None = None) -> dict:
     return _status(pr)
 
 
+def _sent(status: dict, want: str, what: str) -> dict:
+    """The printer finishes its current move first, so the first report can be the old state."""
+    if status.get("state") != want:
+        status["note"] = (f"{what} sent, but the printer still reports {status.get('state')}. "
+                          "It may take a few seconds: check printer_status.")
+    return status
+
+
+@mcp.tool(annotations=ACT)
+@_readable
+def pause_print(printer: str | None = None) -> dict:
+    """Pause the running print; resume_print continues it. Always allowed: use it when
+    the camera shows something you are not sure about, and stop_print only when you
+    are sure, since a stop cannot be undone. Tell the user what you saw.
+    Returns {"error": "not paused: ..."} when no print is RUNNING."""
+    pr = _printer(printer)
+    refusal = pause_refusal(pr.report())
+    if refusal:
+        return {"error": refusal}
+    return _sent(_explain(pr.pause(), pr.serial), "PAUSE", "pause")
+
+
+@mcp.tool(annotations=DANGER)
+@_readable
+def resume_print(user_confirmed: bool = False, printer: str | None = None) -> dict:
+    """Continue a paused print. The printer heats and moves.
+
+    Only call after the user has said yes in this conversation, having seen why the
+    print was paused (show them camera_frame); set user_confirmed=true to record that.
+    Returns {"error": "not resumed: ..."} without that, and when the printer is not
+    paused (state PAUSE)."""
+    if not user_confirmed:
+        return {"error": "not resumed: get the user's explicit OK, then pass user_confirmed=true"}
+    pr = _printer(printer)
+    refusal = resume_refusal(pr.report())
+    if refusal:
+        return {"error": refusal}
+    return _sent(_explain(pr.resume(), pr.serial), "RUNNING", "resume")
+
+
 @mcp.tool(annotations=ACT)
 @_readable
 def clear_error(printer: str | None = None) -> dict:
@@ -650,13 +711,16 @@ def start_monitoring(frame_every_layers: int = 10, frame_every_minutes: int = 5,
 def monitor_events(since_seq: int = 0) -> dict:
     """Events since a sequence number, plus the live status. Poll with the returned
     last_seq. Event kinds: state, step, layer, error, hms, frame, frame_failed,
-    disconnected. Look at 'frame' events' images to check the print visually."""
+    disconnected. Look at 'frame' events' images to check the print visually.
+    The status and 'hms' events carry the error texts, as in printer_status."""
     if not _monitor:
         raise RuntimeError("monitoring is not running; call start_monitoring")
-    events = _monitor.since(since_seq)
+    serial = _monitor.pr.serial
+    events = [{**e, "hms": _with_text(e["hms"], serial)} if e["event"] == "hms" else e
+              for e in _monitor.since(since_seq)]
     status = _monitor.snapshot()
     if status:
-        status["error_text"] = _error_text(status.get("print_error"), _monitor.pr.serial)
+        _explain(status, serial)
     return {"connected": _monitor.connected, "status": status, "events": events,
             "last_seq": events[-1]["seq"] if events else since_seq}
 
