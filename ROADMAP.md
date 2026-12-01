@@ -72,6 +72,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 7. Multiple connected printers
 
+- **Status:** mostly done, merged 2026-11-30 (`485d41c`): one monitor per printer, `slice(printer=...)`, `list_printers(status=true)`. Tested with fakes only, never with a second real printer. Left: filament defaults from what is loaded; `plate_layout` and `find_settings` don't take `printer`; cloud-bound printers still don't appear.
 - **Type:** feature and bug (owner priority)
 - **Where:** `agentslicer/server.py` (tool defaults, the `_monitor` global)
 - **Problem:** every printer tool takes `printer`, but the rest assumes one P2S:
@@ -170,6 +171,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 16. Multi-plate results are mixed and incomplete
 
+- **Status:** done, merged 2026-11-30 (`ea618af`). Verified with a real two-plate slice (130 cubes): per-plate time, weight and parts, totals, and one plate view per plate.
 - **Type:** bug, then feature
 - **Where:** `agentslicer/slicer/orca.py`, `slice_info`
 - **Problem:** time and weight are plate 1's, but the filament list adds every plate's entries. The previews returned with a slice are plate 1 only.
@@ -267,6 +269,8 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 ## Tier 5: small fixes
 
 Each is small; batch them.
+
+**Status (2026-11-30, `a25d12a`):** fixed in one batch, each checked against Orca v2.5.3's source: idle step 255, manual `ams_slots` on an AMS HT, `external_spool=true` mappings, readable errors for a slice timeout and a non-3MF file, the missed final frame, the filament library (1,063 other-brand filaments now listed under `library` and usable in `slice`), and cleanup of the old `placed` folder. None of the printer-side ones were tried on a printer. Still open below: uploads piling up on the printer, a new connection per call, Orca warnings other than NON_CRITICAL, and the filament/printer compatibility check. `set_ams_filament` doesn't take library names yet.
 
 - **Done (2026-11-30):** ~~Projects saved by a newer slicer fail with no reason given~~: found while testing item 11. Orca's CLI refuses a 3MF with a newer file version and only says "run found error". `slice_models` now retries with `--allow-newer-file`, adds a warning to `orca_warnings`, and puts the log's error lines into every slice error.
 - **Some Orca warnings may be dropped** (*unverified*): only lines matching "NON_CRITICAL slicing warnings" are read from Orca's log. Path conflicts between objects, parts outside the plate and filament temperature mismatches may be logged differently and lost. `agentslicer/slicer/orca.py`, `_slicing_warnings`.
