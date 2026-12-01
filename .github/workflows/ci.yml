@@ -22,6 +22,8 @@ jobs:
           echo "AGENTSLICER_ORCA=/opt/orca-slicer/AppRun" >> "$GITHUB_ENV"
       - name: Missing shared libraries
         run: ldd /opt/orca-slicer/bin/orca-slicer | grep "not found" || echo none
+      - name: Fast tests
+        run: uv run --with pytest pytest -q tests
       - name: Smoke test (no display)
         run: env -u DISPLAY uv run python scripts/smoke.py
 
