@@ -62,6 +62,21 @@ with tempfile.TemporaryDirectory() as tmp:
     print("placed:", centres)
     assert all(abs(a - b) < 0.5 for c, w in zip(centres, [(40, 200), (200, 60)]) for a, b in zip(c, w)), centres
     assert len(layout.pack(layout.read_parts([ROOT / "test/cube20.stl"] * 121), bed)) == 121
+
+    # Per-part transforms and filaments: the plate goes to Orca as one 3MF
+    cubes = layout.read_parts([ROOT / "test/cube20.stl"] * 2)
+    want = layout.specs(cubes, [{"x": 60, "y": 60, "scale": [1, 2, 0.5]},
+                                {"x": 180, "y": 180, "rotate_x": 90, "filament": 2}], None, 2)
+    plate = layout.write_placed_3mf(layout.shaped(cubes, want), want, Path(tmp) / "placed3mf" / "cubes.3mf")
+    two = orca.slice_models([plate], Path(tmp), "Bambu Lab P2S 0.4 nozzle", "0.20mm Standard @BBL P2S",
+                            ["Bambu PLA Basic @BBL P2S"] * 2, arrange=False,
+                            overrides={"filament_colour": "#FF0000;#0000FF"})
+    cube_boxes = sorted([round(v) for v in b["bbox"]] for b in json.loads(zipfile.ZipFile(
+        two["file"]).read("Metadata/plate_1.json"))["bbox_objects"] if b["name"] != "wipe_tower")
+    print("placed 3mf:", cube_boxes, [f["used_g"] for f in two["filaments"]])
+    assert cube_boxes == [[50, 40, 70, 80], [170, 170, 190, 190]], cube_boxes
+    grams = [f["used_g"] for f in two["filaments"]]
+    assert len(grams) == 2 and all(g > 0 for g in grams), two["filaments"]
     img = rpreview.render_plate(rgcode.load(Path(pl["file"])), Path(tmp) / "plate.png", bed, boxes)
     assert Path(img["image"]).stat().st_size > 10000, img
 

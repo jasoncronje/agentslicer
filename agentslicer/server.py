@@ -210,7 +210,8 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
           keep_model_settings: bool = True, arrange: str = "orca",
           placements: list[dict] | None = None, spacing: float = 3.0,
           arrange_rotations: bool = False,
-          keep_model_filaments: bool = False, printer: str | None = None) -> list:
+          keep_model_filaments: bool = False, printer: str | None = None,
+          parts: list[dict] | None = None) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. machine, process, filaments: system or the user's own
@@ -256,10 +257,31 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     mm apart; fails naming the parts that don't fit), or "off" (keep the positions saved
     in the files, e.g. a maker's 3MF layout). placements: put each part exactly where
     you say, one {"x", "y", "rotation"} per part in plate_layout's order (x, y = centre
-    of the footprint in bed mm, rotation = degrees counterclockwise about Z). "pack" and
-    placements read STL/OBJ/3MF, split 3MFs into one part per object, and slice plain
-    meshes: per-object settings, painted supports and colours in a 3MF are not kept
-    (its print settings are), so every part prints in filament 1. arrange_rotations: let Orca's arrange rotate parts (denser).
+    of the footprint in bed mm, rotation = degrees counterclockwise about Z).
+    A placement may also carry, all optional:
+    "scale": one factor, or [x, y, z] along the file's axes (2 = twice the size);
+    "mirror": "x", "y" or "z" (or several, "xy"), flipping along that axis of the file;
+    "rotate_x", "rotate_y": degrees about the bed's X / Y axis, counterclockwise seen
+    from the axis' positive end, to choose the face on the bed: rotate_x=90 lays the
+    part on its front (-Y) face, -90 on its back (+Y), rotate_y=90 on its right (+X)
+    face, -90 on its left (-X), 180 on its top;
+    "filament": the 1-based slot in `filaments` this part prints in (default 1).
+    Order: scale, mirror, rotate_x, rotate_y, then rotation about Z; the part is then
+    set down on the bed (lowest point at z = 0) with the centre of its footprint at
+    x, y. plate_layout(models, parts=...) gives the resulting sizes.
+    parts: the same optional keys (not x, y, rotation) per part, for arrange="pack",
+    which then packs the scaled / re-oriented sizes; with placements, a placement's
+    own keys win. A filament beyond the `filaments` given is an error.
+    "pack" and placements read STL/OBJ/3MF and split 3MFs into one part per object.
+    What a 3MF carries: when the only model is one Orca/Bambu project 3MF saved for
+    this printer's bed with one plate, and parts are only moved and turned about Z
+    (x, y, rotation), the file itself is sliced with its objects moved, so
+    modifiers, negative parts, per-object settings, paint and colours are all kept
+    (result: layout_kept_project=true). Otherwise the parts are re-written as plain
+    meshes: per-object settings and paint are not kept (the file's print settings
+    are), dropped modifiers are listed in layout_warnings, a negative part is
+    refused, and each part prints in its `filament` (filament 1 unless given).
+    arrange_rotations: let Orca's arrange rotate parts (denser).
     Every slice writes a new file with a unique name (<model>-<date>-<time>-<id>
     .gcode.3mf, also the job name on the printer's screen); earlier slices are kept, so
     pass the returned `file` on to preview, analyze_print, start_print and check_progress.
@@ -294,22 +316,21 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
         overrides = dict(overrides or {}, filament_colour=";".join(filament_colors))
     if arrange not in ("orca", "pack", "off"):
         raise ValueError(f"arrange must be orca, pack or off, not {arrange!r}")
-    paths, laid_out, layout_warnings = [Path(m) for m in models], None, []
+    paths, laid_out, layout_warnings, kept_project = [Path(m) for m in models], None, [], False
     if placements is not None or arrange == "pack":
         if auto_orient:
             raise ValueError("auto_orient changes footprints after placing: orient the "
-                             "parts first, or use arrange='orca'")
-        parts = layout.read_parts(paths)
-        bed = _machine_bed(machine)
-        laid_out = placements if placements is not None else layout.pack(
-            parts, bed, spacing, rotate=True)
-        layout_warnings = (layout.dropped_warnings(parts)
-                           + layout.check(parts, laid_out, bed))
-        paths = layout.write_placed(parts, laid_out, job / "placed")
+                             "parts first (rotate_x / rotate_y), or use arrange='orca'")
+        paths, laid_out, layout_warnings, kept_project = _lay_out(
+            paths, machine, len(filaments), placements, parts, spacing, job / "placed")
+    elif parts is not None:
+        raise ValueError("parts (per-part scale, mirror, rotate_x, rotate_y, filament) "
+                         "needs arrange='pack' or placements")
+    flattened = laid_out is not None and not kept_project
     wants, model_warnings = project.check(
-        models, machine, filaments,
-        flattened=laid_out is not None, keep_model_filaments=keep_model_filaments,
-        colours=filament_colors)
+        models, machine, filaments, flattened=flattened,
+        part_filaments=sorted({pl.get("filament", 1) for pl in laid_out}) if flattened else None,
+        keep_model_filaments=keep_model_filaments, colours=filament_colors)
     result = orca.slice_models(paths, out, machine, process, filaments, bed_type,
                                overrides, orient=auto_orient,
                                arrange=laid_out is None and arrange == "orca",
@@ -318,6 +339,8 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     result["used"] = used
     if laid_out is not None:
         result["placements"] = laid_out
+    if kept_project:
+        result["layout_kept_project"] = True
     if layout_warnings:
         result["layout_warnings"] = layout_warnings
     if warning := _plate_warning(result):
@@ -410,6 +433,30 @@ def _tidy_work() -> None:
             pass
 
 
+def _lay_out(paths: list[Path], machine: str, filaments: int, placements: list[dict] | None,
+             per_part: list[dict] | None, spacing: float, out_dir: Path):
+    """Place or pack the parts and write what Orca slices with its arrange off.
+    Returns (files to slice, placements, layout warnings, kept_project): kept_project
+    means the project 3MF itself is sliced with its objects moved (layout.keeps_project)."""
+    bed = _machine_bed(machine)
+    keep = layout.keeps_project(paths, (placements or []) + (per_part or []), {
+        k: orca.profile_value("machine", machine, k)
+        for k in ("printable_area", "bed_exclude_area", "printable_height")})
+    read = layout.read_parts(paths, whole=keep)
+    specs = layout.specs(read, placements, per_part, filaments)
+    parts = layout.shaped(read, specs)
+    laid_out = specs if placements is not None else layout.carried(
+        layout.pack(parts, bed, spacing, rotate=True), specs)
+    warnings = layout.dropped_warnings(parts) + layout.check(parts, laid_out, bed)
+    if keep:
+        files = [layout.place_in_project(paths[0], parts, laid_out, out_dir)]
+    elif any("filament" in pl for pl in laid_out):
+        files = [layout.write_placed_3mf(parts, laid_out, out_dir / f"{paths[0].stem}.3mf")]
+    else:
+        files = layout.write_placed(parts, laid_out, out_dir)
+    return files, laid_out, warnings, keep
+
+
 def _machine_bed(machine: str) -> dict:
     area = orca.profile_value("machine", machine, "printable_area")
     if not area:
@@ -420,7 +467,7 @@ def _machine_bed(machine: str) -> dict:
 @mcp.tool(annotations=READ)
 @_readable
 def plate_layout(models: list[str], machine: str | None = None,
-                 spacing: float = 3.0) -> dict:
+                 spacing: float = 3.0, parts: list[dict] | None = None) -> dict:
     """Bed size and every part's footprint, to plan a plate before slice(placements=...).
 
     models: STL/OBJ/3MF paths (a 3MF counts one part per object, in file order; list
@@ -428,18 +475,27 @@ def plate_layout(models: list[str], machine: str | None = None,
     each part's size [w, d, h] as loaded, its tightest_rotation (smallest bounding box)
     and that size, and `packed`: a one-plate layout at `spacing` mm that slice(
     placements=packed) would use, or `pack_error` when they don't all fit.
+    parts: optional, one entry per part in the same order, any of "scale" (a factor
+    or [x, y, z]), "mirror" ("x", "y", "z"), "rotate_x", "rotate_y" (degrees, to lay
+    the part on another face) and "filament" (1-based slot), as in slice's placements.
+    The sizes, footprints and `packed` are then those of the scaled / re-oriented
+    parts, each part's entry names what was applied, and `packed` carries the same
+    keys, so slice(placements=packed) prints exactly this.
     machine: default as in slice (the printer selected in OrcaSlicer, else the P2S
     0.4 nozzle); `machine` in the result names it and its source."""
-    parts = layout.read_parts([Path(m) for m in models])
+    read = layout.read_parts([Path(m) for m in models])
+    specs = layout.specs(read, None, parts)
+    parts = layout.shaped(read, specs)
     chosen = orca_choices.resolve_machine(machine)
     bed = _machine_bed(chosen["value"])
-    out = {"machine": chosen, "bed": bed, "parts": layout.describe(parts),
+    out = {"machine": chosen, "bed": bed,
+           "parts": [{**d, **s} for d, s in zip(layout.describe(parts), specs)],
            "parts_area_mm2": None, "bed_area_mm2": bed["size"][0] * bed["size"][1]}
     out["parts_area_mm2"] = round(sum(p["footprint_area_mm2"] for p in out["parts"]), 1)
     if dropped := layout.dropped_warnings(parts):
         out["layout_warnings"] = dropped
     try:
-        out["packed"] = layout.pack(parts, bed, spacing)
+        out["packed"] = layout.carried(layout.pack(parts, bed, spacing), specs)
     except layout.LayoutError as e:
         out["pack_error"] = str(e)
     return out
