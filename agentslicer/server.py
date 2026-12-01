@@ -26,6 +26,7 @@ from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
 from agentslicer.slicer import layout
 from agentslicer.slicer import orca
+from agentslicer.slicer import orca_choices
 from agentslicer.slicer import settings as slicer_settings
 
 WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expanduser()
@@ -38,7 +39,7 @@ mcp = MCPServer(
     instructions=(
         "Slice 3D models with OrcaSlicer and control a Bambu Lab printer on the local network. "
         "Typical flow: list_profiles -> slice (returns preview images: always show them to the user) -> analyze_print + preview (look for bridges, "
-        "overhangs, missing supports) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
+        "overhangs, missing supports; read the slice's `used` block back to the user) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
         "Error codes in status are explained in the 'error_text' field."
@@ -121,9 +122,8 @@ def list_profiles(kind: str, contains: str = "P2S") -> dict:
 @mcp.tool(annotations=READ)
 @_readable
 def find_settings(search: str | None = None, page: str | None = None, kind: str | None = None,
-                  keys: list[str] | None = None, machine: str = "Bambu Lab P2S 0.4 nozzle",
-                  process: str = "0.20mm Standard @BBL P2S",
-                  filament: str = "Bambu PLA Basic @BBL P2S") -> dict:
+                  keys: list[str] | None = None, machine: str | None = None,
+                  process: str | None = None, filament: str | None = None) -> dict:
     """Every OrcaSlicer setting (600+), from Orca's own source, for slice(overrides=...).
 
     No arguments: the settings tabs and pages, as in Orca's UI (kind = process |
@@ -131,9 +131,13 @@ def find_settings(search: str | None = None, page: str | None = None, kind: str 
     page, one line each. search: matches names, groups and Orca's descriptions, so a
     goal or problem works ("stringing", "warping", "stronger parts", "seam").
     keys: full detail (type, unit, min/max, allowed values, Orca default, description)
-    plus the value in the given machine/process/filament profiles."""
+    plus the value in the given machine/process/filament profiles (default: the ones
+    slice would use, see its `used` block; each value names its profile)."""
     if keys:
-        return slicer_settings.describe(keys, machine, process, filament)
+        used = orca_choices.values(orca_choices.resolve_slice(
+            machine, process, [filament] if filament else None))
+        return slicer_settings.describe(keys, used["machine"], used["process"],
+                                        used["filaments"][0])
     if search:
         return {"results": slicer_settings.search(search, kind)}
     if page:
@@ -149,9 +153,8 @@ def find_settings(search: str | None = None, page: str | None = None, kind: str 
 
 @mcp.tool(annotations=ACT)
 @_readable
-def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
-          process: str = "0.20mm Standard @BBL P2S",
-          filaments: list[str] | None = None, bed_type: str = "supertack",
+def slice(models: list[str], machine: str | None = None, process: str | None = None,
+          filaments: list[str] | None = None, bed_type: str | None = None,
           overrides: dict[str, str] | None = None, auto_orient: bool = False,
           filament_colors: list[str] | None = None,
           keep_model_settings: bool = True, arrange: str = "orca",
@@ -160,9 +163,17 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. machine, process, filaments: system or the user's own
-    (custom) Orca presets, see list_profiles. filaments: one profile per filament slot,
-    default ["Bambu PLA Basic @BBL P2S"]. bed_type: supertack | cool | textured_cool |
-    engineering | smooth_pei | textured_pei. overrides: Orca setting keys to values,
+    (custom) Orca presets, see list_profiles. filaments: one profile per filament slot.
+    bed_type: supertack | cool | textured_cool | engineering | smooth_pei |
+    textured_pei. Leave any of the four out to follow the user's own setup: the
+    printer selected in OrcaSlicer, the process, filament (slot 1) and plate last used
+    with it there; where Orca has none, or its process/filament doesn't exist here or
+    isn't compatible with the machine, the machine's default profile and Supertack.
+    The result's `used` block names the machine, nozzle, process, filaments and
+    bed_type with each one's source: "caller", "orca" (the user's saved choice in
+    Orca) or "default" (orca_skipped says why Orca's choice wasn't used). Read `used`
+    back to the user before printing; a wrong bed_type means wrong bed temperatures.
+    overrides: Orca setting keys to values,
     e.g. {"sparse_infill_density": "25%", "wall_loops": "3", "enable_support": "1"};
     find_settings lists every key with its allowed values. An unknown key fails the slice.
     keep_model_settings (default true): for a project .3mf (e.g. from MakerWorld),
@@ -192,6 +203,9 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     preview_image / plate_image). Always show both images to the user, e.g. as
     Markdown images with their absolute paths."""
     out, job = WORK / "sliced", orca.job_dir(WORK / "jobs")
+    used = orca_choices.resolve_slice(machine, process, filaments, bed_type)
+    machine, process, filaments, bed_type = (
+        used[k]["value"] for k in ("machine", "process", "filaments", "bed_type"))
     kept, kept_notes = {}, []
     if keep_model_settings:
         for m in models:
@@ -218,12 +232,12 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
         layout_warnings = (layout.dropped_warnings(parts)
                            + layout.check(parts, laid_out, bed))
         paths = layout.write_placed(parts, laid_out, job / "placed")
-    result = orca.slice_models(paths, out, machine, process,
-                               filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
+    result = orca.slice_models(paths, out, machine, process, filaments, bed_type,
                                overrides, orient=auto_orient,
                                arrange=laid_out is None and arrange == "orca",
                                arrange_rotations=arrange_rotations, work_dir=job)
     _tidy_work()
+    result["used"] = used
     if laid_out is not None:
         result["placements"] = laid_out
     if layout_warnings:
@@ -278,7 +292,7 @@ def _machine_bed(machine: str) -> dict:
 
 @mcp.tool(annotations=READ)
 @_readable
-def plate_layout(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
+def plate_layout(models: list[str], machine: str | None = None,
                  spacing: float = 3.0) -> dict:
     """Bed size and every part's footprint, to plan a plate before slice(placements=...).
 
@@ -286,10 +300,13 @@ def plate_layout(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     a file twice for two copies). Returns the bed (x/y range in mm, excluded areas),
     each part's size [w, d, h] as loaded, its tightest_rotation (smallest bounding box)
     and that size, and `packed`: a one-plate layout at `spacing` mm that slice(
-    placements=packed) would use, or `pack_error` when they don't all fit."""
+    placements=packed) would use, or `pack_error` when they don't all fit.
+    machine: default as in slice (the printer selected in OrcaSlicer, else the P2S
+    0.4 nozzle); `machine` in the result names it and its source."""
     parts = layout.read_parts([Path(m) for m in models])
-    bed = _machine_bed(machine)
-    out = {"bed": bed, "parts": layout.describe(parts),
+    chosen = orca_choices.resolve_machine(machine)
+    bed = _machine_bed(chosen["value"])
+    out = {"machine": chosen, "bed": bed, "parts": layout.describe(parts),
            "parts_area_mm2": None, "bed_area_mm2": bed["size"][0] * bed["size"][1]}
     out["parts_area_mm2"] = round(sum(p["footprint_area_mm2"] for p in out["parts"]), 1)
     if dropped := layout.dropped_warnings(parts):
@@ -539,13 +556,24 @@ def chamber_light(on: bool, printer: str | None = None) -> dict:
     return _printer(printer).light(on)
 
 
+def _print_options(printer: str | None, **caller) -> dict:
+    """start_print's `used` block. Orca saves the Print dialog options per printer
+    model, so the model comes from Orca's own printer list; no printer is contacted."""
+    try:
+        model = guards.printer_model(orca_printers.connection(printer)[1])
+    except Exception:  # no such printer: the start itself reports that
+        model = ""
+    return orca_choices.resolve_print(model, **caller)
+
+
 @mcp.tool(annotations=DANGER)
 @_readable
 def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: bool = False,
-                bed_leveling: str = "auto", flow_calibration: str = "auto",
-                nozzle_offset_calibration: str = "auto", first_layer_inspection: bool = True,
+                bed_leveling: str | None = None, flow_calibration: str | None = None,
+                nozzle_offset_calibration: str | None = None,
+                first_layer_inspection: bool = True,
                 plate: int = 1, external_spool: bool = False, printer: str | None = None,
-                accept_ams_warnings: bool = False) -> dict:
+                accept_ams_warnings: bool = False, timelapse: bool | None = None) -> dict:
     """Upload a sliced .gcode.3mf and start printing it. The printer heats and moves.
 
     Only call after checking camera_frame shows an empty bed AND the user has said yes
@@ -560,10 +588,20 @@ def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: b
       returned ams_slots back or set accept_ams_warnings=true.
     ams_slots overrides the plan: tray index per filament preset in the file, 0-based
     (AMS 1 slot 1 = 0, -1 = unused). external_spool=true prints from the external
-    spool. Neither is checked for warnings. Calibrations: off | on | auto (auto = as
-    Orca)."""
+    spool. Neither is checked for warnings.
+    Options. bed_leveling, flow_calibration, nozzle_offset_calibration: off | on |
+    auto; timelapse: true | false. Leave one out to use what the user last chose in
+    Orca's Print dialog for this printer model; where Orca has none: auto, and
+    timelapse off. The result's `used` block names each option's value and source
+    ("caller", "orca" or "default"). It is also returned with the not-confirmed
+    error, so call once without user_confirmed to tell the user the options first."""
+    used = _print_options(printer, timelapse=timelapse, bed_leveling=bed_leveling,
+                          flow_calibration=flow_calibration,
+                          nozzle_offset_calibration=nozzle_offset_calibration)
     if not user_confirmed:
-        return {"error": "not started: get the user's explicit OK, then pass user_confirmed=true"}
+        return {"error": "not started: get the user's explicit OK, then pass user_confirmed=true",
+                "used": used}
+    opts = orca_choices.values(used)
     pr = _printer(printer)
     pre = guards.preflight(Path(file), pr.report(), guards.printer_model(pr.serial), plate=plate,
                            ams_slots=ams_slots, external_spool=external_spool,
@@ -571,9 +609,11 @@ def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: b
     if "error" in pre:
         return pre
     pr.print_file(Path(file), plate=plate, use_ams=pre["use_ams"], ams_mapping=pre["ams_mapping"],
-                  ams_mapping2=pre["ams_mapping2"], leveling=bed_leveling, flow=flow_calibration,
-                  nozzle_offset=nozzle_offset_calibration, layer_inspect=first_layer_inspection)
+                  ams_mapping2=pre["ams_mapping2"], leveling=opts["bed_leveling"],
+                  flow=opts["flow_calibration"], nozzle_offset=opts["nozzle_offset_calibration"],
+                  layer_inspect=first_layer_inspection, timelapse=opts["timelapse"])
     status = _status(pr)
+    status["used"] = used
     if pre["plan"]:
         status["ams_plan"] = pre["plan"]
     if pre["warnings"]:
