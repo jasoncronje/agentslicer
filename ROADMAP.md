@@ -116,6 +116,12 @@ Fix these before adding features.
   - **Printer and nozzle:** the machine defaults to `Bambu Lab P2S 0.4 nozzle`, whatever is selected in Orca (`presets.machine`) or fitted to the printer.
   - **Filament:** omitted filaments become `Bambu PLA Basic`, whatever is loaded. A wrong type is refused at `start_print`; a wrong brand of the same type is not.
 - **Fix:** default each of these from Orca's config or the printer's report, and return a `used` block in every slice and print result naming the machine, nozzle, process, filaments, bed type and print options, each marked as chosen by the caller or defaulted. The skill tells the agent to read that block back to the user before printing.
+- **Bed plate cross-check by camera:** once the bed type defaults from Orca, have the agent confirm it against the camera. The agent already has to look at a frame before every print, so this is mostly skill wording.
+  1. Take the frame before slicing, not only before printing: bed type sets the bed temperatures in the G-code, so a mismatch found later means a re-slice.
+  2. Ask one question only: does the bed look like the plate the slice expects (yes / no / can't tell)? Supertack's bright blue is the reliable case. Don't try to tell look-alike plates apart (smooth PEI, engineering, third-party, double-sided).
+  3. The camera never decides. If it agrees, carry on and say so. If it disagrees or can't tell (dark frame, colour cast, bed covered), ask the user.
+  4. Give the skill a short description of each plate's look, and turn the chamber light on first.
+  5. Check first whether the printer already does this: some Bambu models read the plate's marker and pause on a mismatch (step "Identifying build plate type"). Not checked for the P2S.
 
 ### 11. A project 3MF's own filaments and printer are ignored
 
