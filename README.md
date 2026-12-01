@@ -71,7 +71,7 @@ CI runs the smoke test on Linux without a display, in Docker and on Windows. Rel
 | `list_profiles` | Orca machine / process / filament profile names, system and your own (`custom`) |
 | `find_settings` | All 600+ Orca settings: browse by tab/page, search by name or print problem, full detail (type, range, allowed values, default, profile value) |
 | `plate_layout` | Bed size and each part's footprint, plus a tight one-plate packing, to plan a plate |
-| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews |
+| `slice` | Models → `.gcode.3mf`, with setting overrides and plate layout (Orca's arrange, tight one-plate `pack`, or exact `placements`); returns time, weight, filament use, iso and plate previews. For a project 3MF also `model_wants` (the filaments, printer, nozzle and bed type it was made for) and `model_warnings` where the slice differs; refuses a model that prints in more filaments than it was given |
 | `sliced_info` | Estimates for an existing `.gcode.3mf` |
 | `analyze_print` | Layers, per-feature path/filament, bridge / overhang / support layers, seams |
 | `preview` | Toolpath image: `iso` / `top` / `front` / one `layer` (seams marked) / `plate` (whole bed, parts labelled); `highlight` features |

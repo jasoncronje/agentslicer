@@ -26,6 +26,7 @@ from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
 from agentslicer.slicer import layout
 from agentslicer.slicer import orca
+from agentslicer.slicer import project
 from agentslicer.slicer import settings as slicer_settings
 
 WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expanduser()
@@ -156,7 +157,8 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
           filament_colors: list[str] | None = None,
           keep_model_settings: bool = True, arrange: str = "orca",
           placements: list[dict] | None = None, spacing: float = 3.0,
-          arrange_rotations: bool = False) -> list:
+          arrange_rotations: bool = False,
+          keep_model_filaments: bool = False) -> list:
     """Slice STL/3MF/STEP/OBJ files into a printable .gcode.3mf with OrcaSlicer.
 
     models: absolute paths. machine, process, filaments: system or the user's own
@@ -169,6 +171,13 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     keep the maker's deliberate print settings (supports, walls, infill, layer height,
     seam, brim...) on top of the chosen profile; returned as kept_from_model. Your
     overrides win. Set false only if the user wants plain profile defaults.
+    A project .3mf also says what it was made for, returned as model_wants: its
+    filaments (slot, type, colour, profile, used or not), printer, nozzle and bed type.
+    model_warnings lists where this slice differs (a slot's material type, the nozzle
+    size, colours lost): read each one to the user. A model that prints in more
+    filaments than you gave is refused, naming the slots and types it needs: pass one
+    matching filament per slot. keep_model_filaments=true slices it anyway, the slots
+    you didn't give keeping the filament settings saved in the file.
     filament_colors: one "#RRGGBB" per filament, e.g. the loaded AMS colours from
     printer_status; AMS matching uses them (Orca's default is orange #F2754E).
     orca_warnings carries Orca's own slicing warnings; needs_support=true means Orca's
@@ -182,8 +191,8 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     you say, one {"x", "y", "rotation"} per part in plate_layout's order (x, y = centre
     of the footprint in bed mm, rotation = degrees counterclockwise about Z). "pack" and
     placements read STL/OBJ/3MF, split 3MFs into one part per object, and slice plain
-    meshes: per-object settings and painted supports in a 3MF are not kept (its print
-    settings are). arrange_rotations: let Orca's arrange rotate parts (denser).
+    meshes: per-object settings, painted supports and colours in a 3MF are not kept
+    (its print settings are), so every part prints in filament 1. arrange_rotations: let Orca's arrange rotate parts (denser).
     Every slice writes a new file with a unique name (<model>-<date>-<time>-<id>
     .gcode.3mf, also the job name on the printer's screen); earlier slices are kept, so
     pass the returned `file` on to preview, analyze_print, start_print and check_progress.
@@ -218,6 +227,10 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
         layout_warnings = (layout.dropped_warnings(parts)
                            + layout.check(parts, laid_out, bed))
         paths = layout.write_placed(parts, laid_out, job / "placed")
+    wants, model_warnings = project.check(
+        models, machine, filaments or ["Bambu PLA Basic @BBL P2S"],
+        flattened=laid_out is not None, keep_model_filaments=keep_model_filaments,
+        colours=filament_colors)
     result = orca.slice_models(paths, out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
                                overrides, orient=auto_orient,
@@ -243,6 +256,10 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
                                "user which ones matter.")
     if kept_notes:
         result["kept_note"] = " ".join([result.get("kept_note", "")] + kept_notes).strip()
+    if wants:
+        result["model_wants"] = wants
+    if model_warnings:
+        result["model_warnings"] = model_warnings
     if any("support generation" in w for w in result.get("orca_warnings", [])):
         result["needs_support"] = True
         result["advice"] = ("Orca's support check says this model needs support, and support is "

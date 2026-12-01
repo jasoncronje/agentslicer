@@ -40,6 +40,14 @@ the user must connect it in Orca's Device tab (LAN mode) first.
    `kept_from_model` means the file's base profile is unknown here, so none of
    its settings were applied: tell the user. Every slice writes a new, uniquely
    named file; always use the `file` the slice returned.
+   A project `.3mf` also returns `model_wants`: the filaments it was made for
+   (slot, type, colour, used or not), its printer, nozzle and bed type. Tell the
+   user what it needs and read every `model_warnings` sentence to them. Pass one
+   filament profile per used slot, with the same material types, and the
+   colours as `filament_colors`. A model that prints in more filaments than you
+   gave is refused with the slots and types it needs: ask the user which
+   spools to use, then slice again. Don't pass `keep_model_filaments=true`
+   unless the user wants the file's own filament settings for those slots.
 4. **Show the user the previews.** `slice` returns an iso preview of the
    toolpaths (`preview_image`) and a plate view of the whole bed with each part
    labelled where it sits (`plate_image`). Always put both in your reply as
