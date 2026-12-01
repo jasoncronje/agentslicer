@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path
 
 from agentslicer.bridge import ams
+from agentslicer.slicer import plates
 
 
 def printer_model(serial: str) -> str:
@@ -48,13 +49,13 @@ def file_target(path: Path, plate: int = 1) -> dict:
                 cfg = json.loads(z.read("Metadata/project_settings.config"))
             except ValueError:
                 cfg = {}
-    m = re.search(rf'<plate>\s*<metadata key="index" value="{plate}"/>(.*?)</plate>', info, re.S)
+    block = plates.block(info, plate) or ""
 
     def meta(key: str) -> str:
-        for text in (m.group(1) if m else "", info):
-            found = re.search(rf'key="{key}" value="([^"]*)"', text)
-            if found and found.group(1).strip():
-                return found.group(1).strip()
+        for text in (block, info):
+            found = (plates.meta(text, key) or "").strip()
+            if found:
+                return found
         return ""
 
     nozzle = _one_diameter(cfg.get("nozzle_diameter"))

@@ -24,6 +24,8 @@ import re
 import zipfile
 from pathlib import Path
 
+from agentslicer.slicer import plates
+
 VIRTUAL_MAIN = 255
 UNSET = 0xFF
 NO_MATCH = 999999.0
@@ -80,13 +82,11 @@ def file_filaments(path: Path, plate: int = 1) -> tuple[list[dict], int]:
     with zipfile.ZipFile(path) as z:
         info = z.read("Metadata/slice_info.config").decode()
         cfg = json.loads(z.read("Metadata/project_settings.config"))
-    m = re.search(rf'<plate>\s*<metadata key="index" value="{plate}"/>(.*?)</plate>', info, re.S)
-    block = m.group(1) if m else info
+    block = plates.block(info, plate) or info
     ids = cfg.get("filament_ids") or []
     names = cfg.get("filament_settings_id") or []
     out = []
-    for attrs in re.findall(r"<filament ([^>]*)/>", block):
-        a = dict(re.findall(r'(\w+)="([^"]*)"', attrs))
+    for a in plates.filament_rows(block):
         idx = int(a["id"]) - 1
         profile = names[idx] if idx < len(names) else ""
         fid = ids[idx] if idx < len(ids) else ""
