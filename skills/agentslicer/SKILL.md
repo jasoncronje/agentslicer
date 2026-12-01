@@ -112,10 +112,31 @@ there; that one is the default for every tool. With more than one:
    the bed size and each part's footprint, then
    `slice(models, placements=[{"x", "y", "rotation"}, ...])`, one entry per
    part in `plate_layout`'s order. `arrange="off"` keeps a 3MF's own layout.
-   With `pack` or `placements`, a 3MF's modifiers and support blockers or
-   enforcers are not kept (listed in `layout_warnings`: tell the user), and a
-   3MF with a negative part is refused: slice it with `arrange="orca"` or
-   `"off"` instead.
+   Each placement may also change the part itself:
+   - `"scale"`: `1.5`, or `[x, y, z]` per axis of the file.
+   - `"mirror"`: `"x"`, `"y"` or `"z"` (a left-hand version of a right-hand part).
+   - `"rotate_x"` / `"rotate_y"` (degrees) to lay it on another face:
+     `rotate_x=90` puts the front (-Y) face on the bed, `-90` the back,
+     `rotate_y=90` the right (+X) face, `-90` the left, `180` the top.
+   - `"filament"`: the slot in `filaments` it prints in (1 = first). Pass one
+     profile per slot and `filament_colors`; a slot you didn't give is an error.
+   Order: scale, mirror, rotate_x, rotate_y, then `rotation` about Z; the part
+   then sits on the bed with its footprint centred on `x`, `y`. For
+   `arrange="pack"`, or to see the new sizes first, pass the same keys (without
+   x, y, rotation) as `parts`, one entry per part (`{}` for an unchanged one):
+   `plate_layout(models, parts=[{"scale": 2}, {"rotate_x": 90, "filament": 2}])`
+   returns the transformed sizes and a `packed` layout that already carries
+   them, ready for `slice(placements=packed)`.
+   A project 3MF keeps everything (modifiers, negative parts, per-object
+   settings, paint, colours) under `pack` or `placements` only when it is the
+   one model, was saved for this printer's bed with one plate, and its parts
+   are just moved and turned about Z; the result then says
+   `layout_kept_project`. Any scale, mirror, `rotate_x`/`rotate_y` or
+   `filament`, a second model, or another bed re-writes the parts as plain
+   meshes: modifiers and support blockers or enforcers are dropped (listed in
+   `layout_warnings`: tell the user), the file's colours are lost
+   (`model_warnings`), and a 3MF with a negative part is refused: slice that
+   one with `arrange="orca"` or `"off"` instead.
    Check the plate view before printing.
 6. **Supports.** Never tell the user a part "doesn't need support" from
    overhang counts in `analyze_print`; they can't show that. Orca's own check is

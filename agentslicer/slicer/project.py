@@ -184,8 +184,9 @@ def refuse_fewer_filaments(wants: dict, filaments: list[str]) -> None:
         f"user what the model needs and pass one filament profile per slot up to slot {top}, "
         f"with matching material types and filament_colors. To slice with the file's saved "
         f"filaments for the slots you didn't give, pass keep_model_filaments=true. To print "
-        f"it in one colour on purpose, use arrange=\"pack\", which prints every part in "
-        f"filament 1.")
+        f"it in one colour on purpose, give every part \"filament\": 1 (in placements, or in "
+        f"`parts` with arrange=\"pack\"): the parts are then re-written as plain meshes in "
+        f"that filament.")
 
 
 def _type(name: str, value) -> str | None:
@@ -195,11 +196,29 @@ def _type(name: str, value) -> str | None:
         return None
 
 
-def _type_warnings(wants: dict, filaments: list[str], flattened: bool, value) -> list[str]:
+def _flattened_type_warnings(wants: dict, filaments: list[str], slots: list[int],
+                             value) -> list[str]:
+    """Re-written parts print in the slots their placements name, whatever slot the
+    model gave them: warn for each material the model uses that none of those slots is."""
+    given = {s: _type(filaments[s - 1], value) for s in slots if 0 < s <= len(filaments)}
+    given = {s: t for s, t in given.items() if t}
+    if not given:
+        return []
+    now = ", ".join(f"filament {s} ({filaments[s - 1]}, {t})" for s, t in given.items())
+    return [
+        f"{wants['file']} was made for {f['type']} in filament slot {f['slot']}"
+        + (f" ({f['profile']})" if f["profile"] else "")
+        + f", but its re-written parts print in {now}. Tell the user: the maker's settings "
+        f"and the part itself may rely on {f['type']}. Give the parts that need it a "
+        f"{f['type']} profile (a placement's \"filament\") unless they want it this way."
+        for f in _used(wants)
+        if f["type"] and f["type"].upper() not in {t.upper() for t in given.values()}]
+
+
+def _type_warnings(wants: dict, filaments: list[str], value) -> list[str]:
     out = []
     for f in _used(wants):
-        # flattened parts all print in the first filament given
-        i = 0 if flattened else f["slot"] - 1
+        i = f["slot"] - 1
         if not f["type"] or i >= len(filaments):
             continue
         given = _type(filaments[i], value)
@@ -238,19 +257,35 @@ def _same_preset_warning(wants: dict, filaments: list[str], colours: list[str] |
             f"each slot's colour as filament_colors (or different profiles) to keep it."]
 
 
+def _colours_lost(wants: dict, filaments: list[str], slots: list[int]) -> str:
+    used = _used(wants)
+    if slots == [1]:
+        now = f"every part prints in filament 1 ({filaments[0]})"
+    else:
+        now = ("each part prints in the filament its placement names (filament "
+               + ", ".join(str(s) for s in slots) + "; 1 where none is named)")
+    return (f"{wants['file']} prints in {len(used)} filaments ({_named(used)}), but this "
+            f"layout re-writes its parts as plain meshes, so the colours saved in the file "
+            f"(per object, per part and painted) are lost: {now}. Tell the user. To keep "
+            f"them, slice the 3MF itself: arrange=\"orca\" or \"off\", or pack / placements "
+            f"with only x, y and rotation when it is the one model, saved for this bed with "
+            f"one plate. To colour whole parts instead, give each placement a \"filament\".")
+
+
 def model_warnings(wants: dict, machine: str, filaments: list[str], *, flattened: bool = False,
+                   part_filaments: list[int] | None = None,
                    colours: list[str] | None = None, value=orca.profile_value) -> list[str]:
     """Plain sentences for the agent to pass on, about where the slice differs from
     what the model was made for. filaments: the profiles the slice uses, one per slot.
-    flattened: the parts were re-written as plain meshes (pack / placements), so all of
-    them print in filament 1. value: profile_value, replaceable in tests."""
+    flattened: the parts were re-written as plain meshes (pack / placements with a
+    transform or filament, several models, or another bed), so the file's own colours
+    are gone and each part prints in the slot its placement names. part_filaments:
+    those slots (default: all in filament 1). value: profile_value, replaceable in
+    tests."""
     out, used = [], _used(wants)
+    slots = sorted(set(part_filaments or [1]))
     if flattened and len(used) > 1:
-        out.append(
-            f"{wants['file']} prints in {len(used)} filaments ({_named(used)}), but "
-            f"arrange=\"pack\" and placements slice plain meshes, so every part prints in "
-            f"filament 1 ({filaments[0]}): the colours are lost. Tell the user; to keep them, "
-            f"slice the 3MF itself with arrange=\"orca\" or \"off\" and one filament per slot.")
+        out.append(_colours_lost(wants, filaments, slots))
     if not flattened:
         if missing := _missing(wants, len(filaments)):
             out.append(
@@ -260,10 +295,13 @@ def model_warnings(wants: dict, machine: str, filaments: list[str], *, flattened
                 + ", not a profile you chose. Tell the user, and check those slots' material "
                 "and temperatures against what is loaded before printing.")
         out += _same_preset_warning(wants, filaments, colours)
-    return out + _type_warnings(wants, filaments, flattened, value) + _nozzle_warning(wants, machine, value)
+    types = (_flattened_type_warnings(wants, filaments, slots, value) if flattened
+             else _type_warnings(wants, filaments, value))
+    return out + types + _nozzle_warning(wants, machine, value)
 
 
 def check(models: list, machine: str, filaments: list[str], *, flattened: bool = False,
+          part_filaments: list[int] | None = None,
           keep_model_filaments: bool = False, colours: list[str] | None = None,
           value=orca.profile_value) -> tuple[dict | None, list[str]]:
     """(model_wants, model_warnings) for a slice, refusing one that was given fewer
@@ -274,4 +312,4 @@ def check(models: list, machine: str, filaments: list[str], *, flattened: bool =
     if not flattened and not keep_model_filaments:
         refuse_fewer_filaments(wants, filaments)
     return wants, model_warnings(wants, machine, filaments, flattened=flattened,
-                                 colours=colours, value=value)
+                                 part_filaments=part_filaments, colours=colours, value=value)
