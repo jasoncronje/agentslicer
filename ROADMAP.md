@@ -5,7 +5,7 @@ Findings from an independent review of AgentSlicer against OrcaSlicer (2026-11-3
 How the findings were checked:
 
 - Everything comes from reading the code. Nothing was reproduced on a printer.
-- Two items were checked against Orca v2.5.3's source: the Windows config checksum (item 9) and the AMS matching port (item 2).
+- Two items were checked against Orca v2.5.3's source: the Windows config checksum (item 10) and the AMS matching port (item 2).
 - Items marked *unverified* are likely from the code but depend on printer or Orca behaviour that wasn't tested.
 
 Ranking rule: things that can ruin or mis-start a print come first, then the owner's three priorities (items 6 to 8), then wrong answers and broken platforms, then the features most people will hit, then everything else.
@@ -93,61 +93,67 @@ Fix these before adding features.
   - Remaining filament against the sliced job: warn when a spool won't finish the print, not only under 10%.
 - **Also:** `start_print` should refuse on mapping warnings (item 2), and manual `ams_slots` must be right for AMS HT units (Tier 5).
 
-### 9. Printer tools likely fail on Windows
+### 9. User presets
+
+- **Type:** feature (seen in real use)
+- **Where:** `agentslicer/slicer/orca.py`, `_manifest` and `_profile_path` (system profiles only)
+- **Problem:** custom filament, process and machine presets saved in Orca can't be listed or used. In real use an agent sliced with Generic PETG instead of the user's Overture PETG preset, and only re-applied the preset's changes as overrides after the user asked. That workaround is fragile: it depends on the agent noticing, reading the preset by hand and copying every changed value. `set_ams_filament` has the same limit, so a slot can't be set to a custom filament either.
+- **Build:** the presets are plain JSON in Orca's data dir, `user/<account id or default>/{filament,process,machine}/*.json`, each with `inherits` naming a system profile.
+  1. List them in `list_profiles`, marked as the user's, ahead of system profiles.
+  2. Resolve them in `_profile_path` and `profile_value`, following `inherits` into the system tree, and pass them to the CLI (flattened to one file if the CLI can't resolve a user preset's parent itself).
+  3. Use the account folder Orca is signed in to, falling back to `default`.
+  4. In the skill: when the user names a filament or process, look for their own preset first, and say which profile was used in every slice result.
+  5. Let `set_ams_filament` and AMS matching use a custom filament's id.
+
+### 10. Printer tools likely fail on Windows
 
 - **Type:** bug (checked against Orca's source, not run on Windows)
 - **Where:** `agentslicer/bridge/orca_printers.py`, `_load`
 - **Problem:** on Windows, Orca appends a `# MD5 checksum ...` line to `OrcaSlicer.conf`. The plain `json.loads` rejects it, so every printer tool errors. CI doesn't catch it because the smoke test uses no printer.
 - **Fix:** strip a trailing `# MD5 checksum` line before parsing. Add a fixture config with the checksum line to the smoke test.
 
-### 10. Pause and resume
+### 11. Pause and resume
 
 - **Type:** feature
 - **Problem:** the only response to a suspected failure is `stop_print`, which can't be undone. An agent that isn't sure what it sees in the camera has no safe option.
 - **Build:** `pause_print` and `resume_print` (Orca's `command_task_pause` / `command_task_resume`). Resume moves the printer, so it needs the user's OK like `start_print`. Update the skill: pause when unsure, stop when sure.
 
-### 11. Parallel slices collide
+### 12. Parallel slices collide
 
 - **Type:** bug
 - **Where:** `agentslicer/server.py` (`WORK / "sliced"`, `WORK / "placed"`), `agentslicer/slicer/orca.py` (`orca.log`), `agentslicer/slicer/layout.py` (`write_placed` deletes every `*.stl`)
 - **Problem:** two `slice` calls at once share one output folder, one log file and one `placed` folder that is wiped on each call. Agents do call tools in parallel.
 - **Fix:** one working folder per slice. This also gives item 5 its unique file names.
 
-### 12. HMS errors aren't explained
+### 13. HMS errors aren't explained
 
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `_error_text`
 - **Problem:** `error_text` only translates `print_error`. The `errors` list (HMS codes) is passed through raw, although the downloaded table already holds the `device_hms` texts. The MCP instructions say error codes are explained.
 - **Fix:** build each HMS code from its `attr` and `code` fields and look it up in `device_hms`.
 
-### 13. Multi-plate results are mixed and incomplete
+### 14. Multi-plate results are mixed and incomplete
 
 - **Type:** bug, then feature
 - **Where:** `agentslicer/slicer/orca.py`, `slice_info`
 - **Problem:** time and weight are plate 1's, but the filament list adds every plate's entries. The previews returned with a slice are plate 1 only.
 - **Fix:** report estimates per plate, plus totals. Return a plate view for each plate.
 
-### 14. The CLI's `print` skips AMS matching
+### 15. The CLI's `print` skips AMS matching
 
 - **Type:** bug
 - **Where:** `agentslicer/bridge/bambu.py`, `main`
 - **Problem:** `agentslicer-printer print` without `--ams-mapping` sends AMS on with an empty mapping. The MCP tool plans the mapping; the CLI doesn't.
 - **Fix:** run `ams.plan` in the CLI path too, with the same refusal rules as item 2.
 
-### 15. The skill promises things the tools don't do
+### 16. The skill promises things the tools don't do
 
 - **Type:** docs
 - **Where:** `skills/agentslicer/SKILL.md`
 - **Problem:** it mentions thin-wall checks in `analyze_print`, "`clear_error` with resume" and raw moves. None exist.
-- **Fix:** remove them, or build them (resume comes with item 10).
+- **Fix:** remove them, or build them (resume comes with item 11).
 
 ## Tier 3: the features most users will hit
-
-### 16. User presets
-
-- **Type:** feature
-- **Problem:** only system profiles can be used. Custom filament and process presets saved in Orca are invisible, so tuned settings are ignored.
-- **Build:** read the user preset folder in Orca's data dir, list them in `list_profiles`, and resolve their `inherits` against the system tree.
 
 ### 17. Scale, mirror and orientation
 
