@@ -197,18 +197,21 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 19. Scale, mirror and orientation
 
+- **Status:** done, merged 2026-11-30 (`449211e`): placements take `scale`, `mirror`, `rotate_x`, `rotate_y`; `plate_layout` and `pack` use the transformed sizes. Verified by real slices.
 - **Type:** feature
 - **Problem:** parts can only be moved in X/Y and rotated about Z. There is no scale, mirror, or choice of which face sits on the bed (only Orca's auto-orient).
 - **Build:** add `scale`, `mirror` and a full rotation to `placements`; `layout.py` already transforms the meshes.
 
 ### 20. Assign filaments to parts
 
+- **Status:** done, merged 2026-11-30 (`449211e`): a `filament` per placement, written as a 3MF with per-object extruder. Verified by a real two-filament slice through the `slice` tool.
 - **Type:** feature
 - **Problem:** several filaments can be listed, but nothing says which part prints in which. Multi-colour only works with a 3MF that was already painted.
 - **Build:** a `filament` per part in `placements`, written as a 3MF with per-object extruder instead of plain STLs.
 
 ### 21. Keep per-object settings, modifiers and paint through `pack` and `placements`
 
+- **Status:** partly done, merged 2026-11-30 (`449211e`): a single one-plate Orca/Bambu project made for the same bed is now sliced as the file itself with only its transforms rewritten, so negative parts survive (verified by a real slice). Left: multi-plate projects and projects for another bed still lose modifiers and paint; paint and per-object settings surviving was not checked on a real painted file.
 - **Type:** feature (follows item 3)
 - **Problem:** these layouts re-write parts as plain STL, so per-object settings, painted supports, seams and colours are lost.
 - **Build:** write the placed plate as a 3MF that changes only each object's transform, keeping everything else in the file.
@@ -235,6 +238,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 25. Previews by filament
 
+- **Status:** done, merged 2026-11-30 (`e15e263`): `preview(color_by="filament")`, per-filament numbers and filament-change counts in `analyze_print`, and an automatic by-filament preview for multi-filament slices. Checked on a real two-filament slice, prime tower included.
 - **Type:** feature
 - **Problem:** previews colour by feature only. A multi-colour print can't be checked for which colour goes where.
 - **Build:** track tool changes in `render/gcode.py` and add a `color_by="filament"` option.
