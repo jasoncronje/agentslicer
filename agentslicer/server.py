@@ -208,7 +208,8 @@ def slice(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
         bed = _machine_bed(machine)
         laid_out = placements if placements is not None else layout.pack(
             parts, bed, spacing, rotate=True)
-        layout_warnings = layout.check(parts, laid_out, bed)
+        layout_warnings = (layout.dropped_warnings(parts)
+                           + layout.check(parts, laid_out, bed))
         paths = layout.write_placed(parts, laid_out, WORK / "placed")
     result = orca.slice_models(paths, out, machine, process,
                                filaments or ["Bambu PLA Basic @BBL P2S"], bed_type,
@@ -274,6 +275,8 @@ def plate_layout(models: list[str], machine: str = "Bambu Lab P2S 0.4 nozzle",
     out = {"bed": bed, "parts": layout.describe(parts),
            "parts_area_mm2": None, "bed_area_mm2": bed["size"][0] * bed["size"][1]}
     out["parts_area_mm2"] = round(sum(p["footprint_area_mm2"] for p in out["parts"]), 1)
+    if dropped := layout.dropped_warnings(parts):
+        out["layout_warnings"] = dropped
     try:
         out["packed"] = layout.pack(parts, bed, spacing)
     except layout.LayoutError as e:
