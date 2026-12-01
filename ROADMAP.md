@@ -16,7 +16,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 1. `start_print` doesn't check the file matches the printer
 
-- **Status:** done, merged 2026-11-30 (`1d29ff6`). Checked against a live P2S status and real sliced files; no real print started through it yet.
+- **Status:** done, merged 2026-11-30 (`1d29ff6`). Verified on the P2S on 2026-11-30: a real print started through it with the automatic AMS plan.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `start_print`
 - **Problem:** the sliced file's printer model and nozzle size are never compared with the real printer. A file sliced for a P2S with a 0.4 mm nozzle is sent to whichever Bambu printer is selected. Orca blocks this in its Print dialog.
@@ -48,7 +48,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 5. `check_progress` can compare the camera against the wrong file
 
-- **Status:** done, merged 2026-11-30 (`997b2a5`). Whether printers shorten long job names is not verified; a 16+ character prefix is accepted.
+- **Status:** done, merged 2026-11-30 (`997b2a5`). Verified on the P2S on 2026-11-30: `check_progress` matched the job and the render lined up with the camera at layer 5. A 27-character job name was reported in full; longer names are untested, so a 16+ character prefix is accepted.
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `check_progress`; `agentslicer/slicer/orca.py`, `slice_models`
 - **Problem:** it never checks that the printer is printing the file it was given. The sliced file is also named after the first model and overwritten on every slice, so re-slicing a model mid-print replaces the toolpaths being compared.
@@ -148,7 +148,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 13. Pause and resume
 
-- **Status:** built, merged 2026-11-30 (`31c7979`). Never sent to a real printer: try pause then resume during a print, and each in the wrong state.
+- **Status:** built, merged 2026-11-30 (`31c7979`). Verified on the P2S on 2026-11-30: pause at layer 9 gave `PAUSE`, resume continued the print, and each refused in the wrong state and resume refused without confirmation.
 - **Type:** feature
 - **Problem:** the only response to a suspected failure is `stop_print`, which can't be undone. An agent that isn't sure what it sees in the camera has no safe option.
 - **Build:** `pause_print` and `resume_print` (Orca's `command_task_pause` / `command_task_resume`). Resume moves the printer, so it needs the user's OK like `start_print`. Update the skill: pause when unsure, stop when sure.
@@ -163,7 +163,7 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 
 ### 15. HMS errors aren't explained
 
-- **Status:** done, merged 2026-11-30 (`31c7979`). Texts verified against the cached Bambu table; not yet seen with a live HMS message.
+- **Status:** done, merged 2026-11-30 (`31c7979`). Verified on the P2S on 2026-11-30 with a live message ("Front door open").
 - **Type:** bug
 - **Where:** `agentslicer/server.py`, `_error_text`
 - **Problem:** `error_text` only translates `print_error`. The `errors` list (HMS codes) is passed through raw, although the downloaded table already holds the `device_hms` texts. The MCP instructions say error codes are explained.
