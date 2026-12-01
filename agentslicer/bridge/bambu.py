@@ -9,7 +9,10 @@ Commands:
   frame OUT.jpg          grab one camera frame
   light on|off           chamber light
   upload FILE.3mf        upload a sliced 3MF to the printer's storage
-  print FILE.3mf --yes   upload a sliced 3MF and start it (needs --yes)
+  print FILE.3mf --yes   upload a sliced 3MF and start it (needs --yes). Refuses a file
+                         sliced for another printer model or nozzle, and an automatic
+                         AMS plan with warnings (--ams-mapping, --no-ams or
+                         --accept-ams-warnings to go ahead)
   stop                   stop the current print
   clear-error            dismiss the printer's current print error
 
@@ -347,6 +350,27 @@ def summarize(report: dict) -> dict:
     }
 
 
+def _print(pr: Printer, a) -> dict:
+    """The CLI's print: the same checks as the MCP start_print tool (bridge/guards.py)."""
+    if not a.yes:
+        return {"error": "refusing to start without --yes (confirm the bed is clear)"}
+    from agentslicer.bridge import guards
+    pre = guards.preflight(a.file, pr.report(), guards.printer_model(pr.serial), plate=a.plate,
+                           ams_slots=a.ams_mapping, external_spool=a.no_ams,
+                           accept_ams_warnings=a.accept_ams_warnings)
+    if "error" in pre:
+        return pre
+    out = pr.print_file(a.file, plate=a.plate, use_ams=pre["use_ams"],
+                        ams_mapping=pre["ams_mapping"], ams_mapping2=pre["ams_mapping2"],
+                        leveling=a.leveling, flow=a.flow, nozzle_offset=a.nozzle_offset,
+                        layer_inspect=not a.no_layer_inspect)
+    if pre["plan"]:
+        out["ams_plan"] = pre["plan"]
+    if pre["warnings"]:
+        out["warnings"] = pre["warnings"]
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--printer", help="name or serial of a printer connected in OrcaSlicer "
@@ -361,8 +385,11 @@ def main() -> int:
     s = sub.add_parser("print", help="upload a local sliced 3MF and start it")
     s.add_argument("file", type=Path)
     s.add_argument("--plate", type=int, default=1)
-    s.add_argument("--ams-mapping", type=lambda v: [int(x) for x in v.split(",")])
-    s.add_argument("--no-ams", action="store_true")
+    s.add_argument("--ams-mapping", type=lambda v: [int(x) for x in v.split(",")],
+                   help="tray index per filament preset, e.g. 0,1 (default: planned as Orca does)")
+    s.add_argument("--no-ams", action="store_true", help="print from the external spool")
+    s.add_argument("--accept-ams-warnings", action="store_true",
+                   help="start although the automatic AMS plan has warnings")
     for opt in ("leveling", "flow", "nozzle-offset"):
         s.add_argument(f"--{opt}", choices=["off", "on", "auto"], default="auto")
     s.add_argument("--no-layer-inspect", action="store_true")
@@ -385,13 +412,7 @@ def main() -> int:
         elif a.cmd == "upload":
             out = pr.upload(a.file)
         elif a.cmd == "print":
-            if not a.yes:
-                out = {"error": "refusing to start without --yes (confirm the bed is clear)"}
-            else:
-                out = pr.print_file(a.file, plate=a.plate, use_ams=not a.no_ams,
-                                    ams_mapping=a.ams_mapping, leveling=a.leveling,
-                                    flow=a.flow, nozzle_offset=a.nozzle_offset,
-                                    layer_inspect=not a.no_layer_inspect)
+            out = _print(pr, a)
     except Exception as e:  # report every failure as JSON for agents
         out = {"error": f"{type(e).__name__}: {e}"}
     print(json.dumps(out, indent=2))

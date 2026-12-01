@@ -239,6 +239,16 @@ def plan(path: Path, report: dict, plate: int = 1) -> dict:
             if t["remain_pct"] is not None and t["remain_pct"] < 10:
                 warnings.append(f"{where} is at {t['remain_pct']}%")
         rows.append(row)
+    shared: dict[int, list[int]] = {}
+    for f, t in zip(filaments, picks):
+        if t is not None:
+            shared.setdefault(t["index"], []).append(f["index"] + 1)
+    for index, wants in shared.items():
+        if len(wants) > 1:  # map_filaments reuses a tray when no unused one fits
+            t = next(t for t in picks if t is not None and t["index"] == index)
+            where = "the external spool" if t["external"] else f"AMS {t['ams_id'] + 1} slot {t['slot_id'] + 1}"
+            warnings.append(f"filaments {' and '.join(map(str, wants))} would all print from "
+                            f"{where} ({t['type']} #{t['color'][:6]})")
     used = [t for t in picks if t is not None]
     return {"ok": all(t is not None for t in picks), "mapping": rows, "warnings": warnings,
             "ams_mapping": v0, "ams_mapping2": v1,
