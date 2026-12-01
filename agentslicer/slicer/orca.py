@@ -19,7 +19,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from . import sync
+from . import plates, sync
 
 VENDOR = "BBL"
 
@@ -554,8 +554,44 @@ def _patch_model_id(path: Path, model_id: str) -> None:
     shutil.move(tmp, path)
 
 
-def slice_info(path: Path) -> dict:
-    """Estimates and key settings from a sliced 3MF."""
+def _readable_time(secs: int) -> str:
+    return f"{secs // 3600}h {secs % 3600 // 60}m"
+
+
+def _plate_detail(index: int, block: str, objects: list[str] | None) -> dict:
+    """One plate's estimates from its slice_info block. objects: the names in its
+    plate_N.json, or None when the file has none (the block's <object> rows then)."""
+    secs = int(float(plates.meta(block, "prediction") or 0))
+    return {
+        "plate": index,
+        "print_time_s": secs,
+        "print_time": _readable_time(secs),
+        "weight_g": float(plates.meta(block, "weight") or 0),
+        "filaments": [{"slot": int(f["id"]), "type": f.get("type"), "color": f.get("color"),
+                       "used_g": float(f.get("used_g") or 0), "used_m": float(f.get("used_m") or 0)}
+                      for f in plates.filament_rows(block) if f.get("id", "").isdigit()],
+        "objects": objects if objects is not None else plates.object_names(block),
+    }
+
+
+def _plate_totals(details: list[dict]) -> dict:
+    """Time, weight and filament use (per slot) summed over the plates."""
+    slots: dict[int, dict] = {}
+    for f in (f for d in details for f in d["filaments"]):
+        t = slots.setdefault(f["slot"], dict(f, used_g=0.0, used_m=0.0))
+        t["used_g"] = round(t["used_g"] + f["used_g"], 2)
+        t["used_m"] = round(t["used_m"] + f["used_m"], 2)
+    secs = sum(d["print_time_s"] for d in details)
+    return {"print_time_s": secs, "print_time": _readable_time(secs),
+            "weight_g": round(sum(d["weight_g"] for d in details), 2),
+            "filaments": [slots[k] for k in sorted(slots)]}
+
+
+def slice_info(path: Path, plate: int | None = None) -> dict:
+    """Estimates and key settings from a sliced 3MF. Each plate is its own print job:
+    plates_detail has one entry per plate with G-code, total sums them, and the
+    top-level print_time/weight_g/filaments describe one plate, named in `plate`:
+    the one asked for, else the first with G-code."""
     with zipfile.ZipFile(path) as z:
         info = z.read("Metadata/slice_info.config").decode()
         cfg = json.loads(z.read("Metadata/project_settings.config"))
@@ -568,22 +604,28 @@ def slice_info(path: Path) -> dict:
                 plate_objects[int(m.group(1))] = [o.get("name") for o in objs]
         plate_objects = dict(sorted(plate_objects.items()))
 
-    def meta(key):
-        m = re.search(rf'key="{key}" value="([^"]*)"', info)
-        return m.group(1) if m else None
-
-    filaments = [dict(re.findall(r'(\w+)="([^"]*)"', f))
-                 for f in re.findall(r"<filament ([^>]*)/>", info)]
-    secs = int(meta("prediction") or 0)
-    return {
-        "print_time_s": secs,
-        "print_time": f"{secs // 3600}h {secs % 3600 // 60}m",
-        "weight_g": float(meta("weight") or 0),
-        "plates": sum(1 for n in names if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)),
+    blocks = plates.blocks(info)
+    sliced = sorted(int(m.group(1)) for n in names
+                    if (m := re.fullmatch(r"Metadata/plate_(\d+)\.gcode", n)))
+    # a file without any G-code entry (a bare slice_info) still reports its blocks
+    details = [_plate_detail(i, blocks.get(i, ""), plate_objects.get(i))
+               for i in (sliced or sorted(blocks))]
+    empty = sorted((set(blocks) | set(plate_objects)) - {d["plate"] for d in details})
+    if plate is not None and plate not in {d["plate"] for d in details}:
+        have = ", ".join(str(d["plate"]) for d in details) or "none"
+        raise ValueError(f"no sliced plate {plate} in {path.name} (plates with G-code: {have})")
+    top = next((d for d in details if plate in (None, d["plate"])),
+               _plate_detail(1, info, None))
+    result = {
+        "print_time_s": top["print_time_s"],
+        "print_time": top["print_time"],
+        "weight_g": top["weight_g"],
+        "plates": len(sliced),
+        "plate": top["plate"],
         "plate_objects": plate_objects,
-        "filaments": [{"slot": int(f["id"]), "type": f.get("type"), "color": f.get("color"),
-                       "used_g": float(f.get("used_g", 0)), "used_m": float(f.get("used_m", 0))}
-                      for f in filaments],
+        "filaments": top["filaments"],
+        "plates_detail": details,
+        "total": _plate_totals(details),
         "bed_type": cfg.get("curr_bed_type"),
         "printer": cfg.get("printer_settings_id"),
         "process": cfg.get("print_settings_id"),
@@ -592,3 +634,11 @@ def slice_info(path: Path) -> dict:
                   if isinstance(cfg.get("sparse_infill_density"), list) else cfg.get("sparse_infill_density"),
         "supports": cfg.get("enable_support"),
     }
+    if empty:
+        result["empty_plates"] = empty
+    if len(details) > 1:
+        result["plate_note"] = (
+            f"{len(details)} plates, each a separate print job. The top-level print_time, "
+            f"weight_g and filaments are plate {top['plate']} only; plates_detail has every "
+            f"plate and total their sum.")
+    return result

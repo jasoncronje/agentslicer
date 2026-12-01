@@ -93,7 +93,17 @@ there; that one is the default for every tool. With more than one:
    so the user sees what will print before deciding. Do the same for any
    `preview` you discuss.
 5. **Plate layout.** Several parts are arranged by Orca by default. If `slice`
-   returns `plate_warning` (Orca put some parts on plate 2+), tell the user and,
+   returns `plate_warning`, the file has more than one plate (Orca put some
+   parts on plate 2+, or the project has several plates). Each plate is a
+   separate print job: `plates_detail` gives every plate's print time, weight,
+   filaments and parts, `total` their sum, and the top-level `print_time`,
+   `weight_g` and `filaments` are plate 1 only, so quote per-plate numbers and
+   the total, never plate 1's as the whole job. Show every plate view
+   (`plate_images`; `plate_images_note` names plates beyond the first 6, render
+   those with `preview(view="plate", plate=N)`). Print them one at a time with
+   `start_print(plate=N)`, each with its own bed check and OK;
+   `sliced_info(file, plate=N)` and `plan_ams_mapping(file, plate=N)` give one
+   plate's numbers and spools. Tell the user and,
    when they want one plate, re-slice with `arrange="pack"` (tight packing onto
    one plate; lower `spacing`, default 3 mm, packs tighter) or exact
    `placements`. To lay out a plate yourself, call `plate_layout(models)` for

@@ -36,6 +36,7 @@ WORK = Path(os.environ.get("AGENTSLICER_WORK", "~/.cache/agentslicer")).expandus
 HMS_HOST = "e.bambulab.com"  # AppConfig::get_hms_host (product environment)
 HMS_MAX_AGE = 7 * 86400
 LIST_STATUS_TIMEOUT = 6  # seconds per printer in list_printers(status=true)
+MAX_PLATE_IMAGES = 6  # plate views returned with one slice; preview() renders the rest
 KEEP_SLICED = 50  # newest sliced files kept; nothing younger than a day is ever deleted
 
 mcp = MCPServer(
@@ -224,7 +225,7 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     support check found floating regions, cantilevers or large overhangs while support
     is off.
     Plate layout. arrange: "orca" (default, Orca's own arrange; on a crowded plate it
-    moves what doesn't fit to plate 2+, reported in plate_objects + plate_warning),
+    moves what doesn't fit to plate 2+, reported in plates_detail + plate_warning),
     "pack" (packs every part tightly onto ONE plate by rotated bounding boxes, `spacing`
     mm apart; fails naming the parts that don't fit), or "off" (keep the positions saved
     in the files, e.g. a maker's 3MF layout). placements: put each part exactly where
@@ -239,7 +240,14 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
     Returns the output file plus print time, weight and filament use, an iso preview of
     the toolpaths and a plate view of the whole bed with each part labelled (paths in
     preview_image / plate_image). Always show both images to the user, e.g. as
-    Markdown images with their absolute paths."""
+    Markdown images with their absolute paths.
+    More than one plate (a multi-plate project, or parts Orca moved to plate 2+): each
+    plate is a separate print job. plates_detail gives every plate's print time,
+    weight, filaments and objects, total their sum, and the top-level print_time,
+    weight_g and filaments are the plate named in `plate` (plate 1) only. A plate view
+    is returned for each plate (plate_images, the first 6; plate_images_note says when
+    there are more) and the iso preview shows plate 1. Read plate_warning to the user
+    and show every plate view."""
     out, job = WORK / "sliced", orca.job_dir(WORK / "jobs")
     used = orca_choices.resolve_slice(
         machine, process, filaments, bed_type,
@@ -286,14 +294,8 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
         result["placements"] = laid_out
     if layout_warnings:
         result["layout_warnings"] = layout_warnings
-    if result.get("plates", 1) > 1:
-        extra = "; ".join(f"plate {k}: {layout.counted(v)}"
-                          for k, v in result.get("plate_objects", {}).items() if k != 1)
-        result["plate_warning"] = (
-            f"The parts don't all fit on one plate: {result['plates']} plates. Estimates and "
-            f"previews are plate 1; {extra}. Tell the user; to keep them on "
-            f"one plate re-slice with arrange='pack' (smaller spacing packs tighter) or "
-            f"placements.")
+    if warning := _plate_warning(result):
+        result["plate_warning"] = warning
     if kept:
         result["kept_from_model"] = kept
         result["kept_note"] = ("The model's own print settings (as its maker saved them, e.g. "
@@ -311,17 +313,61 @@ def slice(models: list[str], machine: str | None = None, process: str | None = N
                             "off. Tell the user before printing; re-slice with overrides "
                             "{'enable_support': '1'} (tree supports are Orca's default style) "
                             "or re-orient, then show the new preview.")
-    images = []
+    return [*_slice_previews(result), json.dumps(result)]
+
+
+def _plate_warning(result: dict) -> str | None:
+    """What to tell the user when a slice holds more than one plate, else None."""
+    plates = result.get("plates_detail", [])
+    if len(plates) < 2:
+        return None
+    each = "; ".join(f"plate {p['plate']}: {p['print_time']}, {p['weight_g']} g, "
+                     f"{layout.counted(p['objects']) or 'no parts listed'}" for p in plates)
+    total = result["total"]
+    return (f"This file has {len(plates)} plates, and each one is a separate print job: "
+            f"start them one at a time with start_print(plate=N). {each}. All plates "
+            f"together: {total['print_time']}, {total['weight_g']} g. The top-level "
+            f"print_time, weight_g and filaments are plate {result['plate']} only. Tell the "
+            f"user; to keep the parts on one plate re-slice with arrange='pack' (smaller "
+            f"spacing packs tighter) or placements.")
+
+
+def _slice_previews(result: dict) -> list:
+    """Render a slice's pictures and record their paths in result: an iso preview of
+    the first plate and a plate view of every plate, up to MAX_PLATE_IMAGES."""
+    file = Path(result["file"])
+    plates = [p["plate"] for p in result.get("plates_detail", [])] or [result.get("plate", 1)]
+    shown, errors, plate_images = plates[:MAX_PLATE_IMAGES], [], {}
     try:
-        img, _ = _render_preview(Path(result["file"]), "iso")
-        plate_img, _ = _render_preview(Path(result["file"]), "plate")
-        result["preview_image"], result["plate_image"] = str(img), str(plate_img)
-        result["show_user"] = ("Show both previews to the user: "
-                               f"![preview]({img}) ![plate]({plate_img})")
-        images = [Image(path=img), Image(path=plate_img)]
+        iso, _ = _render_preview(file, "iso", plate=shown[0])
+        result["preview_image"] = str(iso)
     except Exception as e:  # a slice is still usable without its pictures
-        result["preview_error"] = str(e)
-    return [*images, json.dumps(result)]
+        iso = None
+        errors.append(str(e))
+    for n in shown:
+        try:
+            plate_images[n] = _render_preview(file, "plate", plate=n)[0]
+        except Exception as e:
+            errors.append(f"plate {n}: {e}")
+    if plate_images:
+        result["plate_image"] = str(next(iter(plate_images.values())))
+    if len(plates) > 1:
+        result["plate_images"] = {n: str(p) for n, p in plate_images.items()}
+    if len(plates) > len(shown):
+        result["plate_images_note"] = (
+            f"Plate views are shown for the first {len(shown)} of {len(plates)} plates; "
+            f"call preview(view='plate', plate=N) for plates "
+            f"{', '.join(str(n) for n in plates[len(shown):])}.")
+    if errors:
+        result["preview_error"] = "; ".join(errors)
+    paths = ([iso] if iso else []) + list(plate_images.values())
+    if paths:
+        labels = (["preview"] if iso else []) + [
+            f"plate {n}" if len(plates) > 1 else "plate" for n in plate_images]
+        result["show_user"] = (
+            f"Show {'both' if len(paths) == 2 else 'all'} previews to the user: "
+            + " ".join(f"![{label}]({path})" for label, path in zip(labels, paths)))
+    return [Image(path=path) for path in paths]
 
 
 def _tidy_work() -> None:
@@ -402,9 +448,15 @@ def _plate_meta(file: Path, plate: int):
 
 @mcp.tool(annotations=READ)
 @_readable
-def sliced_info(file: str) -> dict:
-    """Estimates and key settings of an already sliced .gcode.3mf."""
-    return orca.slice_info(Path(file))
+def sliced_info(file: str, plate: int | None = None) -> dict:
+    """Estimates and key settings of an already sliced .gcode.3mf.
+
+    A file can hold several plates, and each plate is a separate print job.
+    plates_detail lists every plate with G-code: its number, print time, weight,
+    filaments and objects; total sums them; empty_plates names plates without G-code.
+    The top-level print_time, weight_g and filaments describe ONE plate, named in
+    `plate`: the one you pass, else the first with G-code (plate 1 normally)."""
+    return orca.slice_info(Path(file), plate)
 
 
 @mcp.tool(annotations=READ)
@@ -685,6 +737,9 @@ def start_print(file: str, ams_slots: list[int] | None = None, user_confirmed: b
     ams_slots overrides the plan: tray index per filament preset in the file, 0-based
     (AMS 1 slot 1 = 0, -1 = unused). external_spool=true prints from the external
     spool. Neither is checked for warnings.
+    plate: which plate of the file to print (default 1). A file with several plates
+    (see plates_detail from slice or sliced_info) is one print job per plate: start
+    plate 1, and after it finishes and the bed is cleared, call again with plate=2.
     Options. bed_leveling, flow_calibration, nozzle_offset_calibration: off | on |
     auto; timelapse: true | false. Leave one out to use what the user last chose in
     Orca's Print dialog for this printer model; where Orca has none: auto, and
