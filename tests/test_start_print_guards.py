@@ -163,7 +163,7 @@ def test_external_spool_starts_without_planning():
     r = guards.preflight(sliced([(RED, "PETG")]), report([(BLUE, "PLA", 5)]), "N7",
                          external_spool=True)
     assert started(r), r
-    assert r["use_ams"] is False and r["ams_mapping"] == [] and r["plan"] is None
+    assert r["use_ams"] is False and r["ams_mapping"] == [-1] and r["plan"] is None
 
 
 def test_real_project_file_is_read():

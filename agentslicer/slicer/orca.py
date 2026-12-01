@@ -10,6 +10,7 @@ Setting overrides are passed as CLI flags (--sparse-infill-density 40%).
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import secrets
@@ -22,6 +23,10 @@ from pathlib import Path
 from . import sync
 
 VENDOR = "BBL"
+# PresetBundle::ORCA_FILAMENT_LIBRARY: filaments only, mostly other brands. The CLI
+# resolves a file from this tree as it does one from a vendor's (resolve_preset_config
+# finds the manifest beside the folder), and already loads it as the base of every vendor.
+LIBRARY = "OrcaFilamentLibrary"
 
 # Names accepted by --curr-bed-type, keyed by short alias.
 BED_TYPES = {
@@ -62,6 +67,47 @@ def list_profiles(kind: str, contains: str = "", user: bool = True) -> list[str]
     if user:
         out += [n for n in user_custom(kind, contains) if n not in out]
     return out
+
+
+@functools.lru_cache(maxsize=2)
+def _library(root: Path) -> dict[str, dict]:
+    """name -> {path, usable, printers} for every filament in Orca's filament library.
+    usable: a preset to print with, not a parent; printers: its compatible_printers,
+    empty when it fits every printer (as the "@System" ones do)."""
+    try:
+        entries = json.loads((root / f"{LIBRARY}.json").read_text(encoding="utf-8"))["filament_list"]
+    except (OSError, KeyError, ValueError):  # an Orca without the library
+        return {}
+    out = {}
+    for e in entries:
+        path = root / LIBRARY / e["sub_path"]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        out[e["name"]] = {"path": path, "usable": data.get("instantiation") == "true",
+                          "inherits": data.get("inherits"),
+                          "printers": data.get("compatible_printers")}
+    for name, p in out.items():  # compatible_printers may come from a parent
+        seen = {name}
+        while p["printers"] is None:
+            parent = out.get(p["inherits"])
+            if parent is None or p["inherits"] in seen:
+                break
+            seen.add(p["inherits"])
+            p = parent
+        out[name]["printers"] = p["printers"] or []
+    return out
+
+
+def library_filaments(contains: str = "") -> list[str]:
+    """Filaments from Orca's filament library whose name, or a printer they are made
+    for, contains `contains`. Bambu's own manifest wins a shared name."""
+    c = contains.lower()
+    own = _system_paths("filament", library=False)
+    return [n for n, p in _library(_profiles()).items()
+            if p["usable"] and n not in own
+            and (c in n.lower() or any(c in m.lower() for m in p["printers"]))]
 
 
 def user_custom(kind: str, contains: str = "") -> list[str]:
@@ -124,9 +170,12 @@ def is_user_preset(kind: str, name: str) -> bool:
     return name not in _system_paths(kind) and name in user_presets(kind)
 
 
-def _system_paths(kind: str) -> dict[str, Path]:
+def _system_paths(kind: str, library: bool = True) -> dict[str, Path]:
     root = _profiles() / VENDOR
-    return {e["name"]: root / e["sub_path"] for e in _manifest()[KIND_KEYS[kind]]}
+    own = {e["name"]: root / e["sub_path"] for e in _manifest()[KIND_KEYS[kind]]}
+    if kind != "filament" or not library:
+        return own
+    return {**{n: p["path"] for n, p in _library(_profiles()).items()}, **own}
 
 
 def _profile_path(kind: str, name: str) -> Path:

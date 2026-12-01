@@ -128,14 +128,19 @@ class Monitor:
             self._grab(layer, reason="paused")
 
     def _grab(self, layer, reason: str) -> None:
-        """Save a camera frame in the background (ffmpeg takes a few seconds)."""
-        if not self._frame_busy.acquire(blocking=False):
+        """Save a camera frame in the background (ffmpeg takes a few seconds). A layer
+        or interval frame is skipped while another is being captured; the frame of a
+        finish, fail or pause is the one that matters, so it waits its turn instead."""
+        wait = reason not in ("layer", "interval")
+        if not wait and not self._frame_busy.acquire(blocking=False):
             return
         self.last_frame_t = time.time()
         if layer is not None:
             self.last_frame_layer = layer
 
         def run():
+            if wait:
+                self._frame_busy.acquire()
             try:
                 path = self.dir / f"frame-{time.strftime('%H%M%S')}-L{layer if layer is not None else 'x'}.jpg"
                 self.pr.frame(path, width=1280)
