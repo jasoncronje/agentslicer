@@ -606,7 +606,8 @@ def analyze_print(file: str, plate: int = 1) -> dict:
 
 @mcp.tool(annotations=READ)
 @_readable
-def check_model(models: list[str], machine: str | None = None) -> dict:
+def check_model(models: list[str], machine: str | None = None,
+                filament: str | None = None) -> dict:
     """Lint models before slicing: geometry problems that make a slice fail or print wrong.
 
     models: STL/OBJ/3MF paths (a 3MF gives one entry per object). Per part: triangle
@@ -614,22 +615,47 @@ def check_model(models: list[str], machine: str | None = None) -> dict:
     errors) and issues, each {severity: error|warning|info, check, text}. Checks:
     open_edges (holes), non_manifold_edges, flipped_faces, inside_out, nested_shells
     (an inner shell facing outward prints walls and solid skin instead of infill),
-    floating_shells (pieces starting above the bed), tiny (wrong unit?), thin (under
-    0.8 mm), too_big / too_tall for the machine's bed. Read every error and warning
-    to the user before slicing. machine: default as in slice. Thin walls inside a part
-    are not measured; whether the inside prints as infill is analyze_print's
-    solid_infill_warning, after slicing."""
+    floating_shells (pieces starting above the bed), tiny (wrong unit?), thin (part
+    under two nozzle widths), too_big / too_tall for the machine's bed, and:
+    thin_walls (walls, pins or text thinner than the nozzle: won't print) and
+    thin_walls_single_line (under two nozzle widths: weak), narrow_gaps (under 0.3 mm:
+    clearances and engraving fuse shut), each with thinnest_mm, area_mm2 and
+    around_mm (where, in file coordinates); self_intersecting (the surface folds
+    through itself) vs overlapping_shells (separate bodies, merged: fine);
+    bed_contact (point or edge contact, or a tiny first layer), tipping (tall on a
+    narrow base), warping (shrink-prone filament such as ABS/ASA/PA/PC on a long or
+    large base). Orientation is as loaded. Each part also gives bed_contact_mm2 and
+    footprint_mm2; `skipped` names checks that could not run. Read every error and
+    warning to the user before slicing.
+    machine, filament: defaults as in slice; filament (a profile name or a type like
+    "ABS") sets the warping check, the machine's nozzle the thin-wall limits. Whether
+    the inside prints as infill is analyze_print's solid_infill_warning, after slicing."""
     parts = layout.read_parts([Path(m) for m in models])
-    chosen = orca_choices.resolve_machine(machine)
+    used = orca_choices.resolve_slice(machine, filament_names=[filament] if filament else None)
+    chosen = used["machine"]
     bed = _machine_bed(chosen["value"])
+    try:
+        nozzle = float(used["nozzle"]["value"])
+    except (TypeError, ValueError, KeyError):
+        nozzle = 0.4
+    fname = (used["filaments"].get("value") or [None])[0]
+    try:
+        material = orca.profile_value("filament", fname, "filament_type") if fname else None
+    except Exception:  # not a profile name: take it as the type itself
+        material = fname
+    if isinstance(material, list):
+        material = material[0] if material else None
     height = orca.profile_value("machine", chosen["value"], "printable_height")
     try:
         height = float(height) if height else None
     except (TypeError, ValueError):
         height = None
-    out = [{"model": p.model, "name": p.name, **meshcheck.check(p.tris, bed, height)}
-           for p in parts]
-    return {"machine": chosen, "ok": all(p["ok"] for p in out), "parts": out}
+    out = [{"model": p.model, "name": p.name,
+            **meshcheck.check(p.tris, bed, height, nozzle, material)} for p in parts]
+    return {"machine": chosen, "nozzle_mm": nozzle,
+            "filament": {"value": fname, "type": material,
+                         "source": used["filaments"].get("source")},
+            "ok": all(p["ok"] for p in out), "parts": out}
 
 
 @mcp.tool(annotations=READ)

@@ -173,9 +173,13 @@ there; that one is the default for every tool. With more than one:
    one with `arrange="orca"` or `"off"` instead.
    Check the plate view before printing.
 6. **Lint the model.** Before the first slice of a new model, run
-   `check_model(models)` and read every error and warning to the user (holes,
-   inside-out faces, nested shells, floating pieces, wrong unit, too big). Don't
-   slice past an error without the user's OK.
+   `check_model(models, filament=...)` and read every error and warning to the
+   user (holes, inside-out faces, self-intersections, nested shells, floating
+   pieces, too-thin walls, gaps that fuse, poor bed contact, tipping, warping,
+   wrong unit, too big). Pass the filament so warping is judged for it. Don't
+   slice past an error without the user's OK; for bed_contact, tipping or
+   warping, suggest a brim (`overrides={"brim_type": "outer_only"}`) or a better
+   face down.
 6b. **Supports.** Never tell the user a part "doesn't need support" from
    overhang counts in `analyze_print`; they can't show that. Orca's own check is
    authoritative. If `slice` returns `needs_support: true` (Orca's own check found

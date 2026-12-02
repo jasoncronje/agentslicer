@@ -105,3 +105,42 @@ def test_solid_check_on_real_gcode():
     settings = dict(re.findall(r"^; (\w+) = (.*)$", text, re.M))
     assert settings["sparse_infill_density"] == "15%"
     meshcheck.solid_check(a["features"], settings)  # runs on real data
+
+
+def test_thin_wall_and_clean_cube_has_none():
+    assert "thin_walls" not in checks(meshcheck.check(box(hi=(20, 20, 20)), BED))
+    c = checks(meshcheck.check(box(hi=(20, 20, 0.3)), BED))
+    assert c["thin_walls"]["thinnest_mm"] < 0.4
+
+
+def test_narrow_gap_between_stacked_parts():
+    t = np.concatenate([box(hi=(10, 10, 10)), box((0, 0, 10.1), (10, 10, 20))])
+    c = checks(meshcheck.check(t, BED))
+    assert c["narrow_gaps"]["thinnest_mm"] <= 0.11 and "floating_shells" not in c
+
+
+def test_overlapping_shells_are_not_thin_or_gaps():
+    t = np.concatenate([box(hi=(20, 20, 20)), box((5, 5, 5), (30, 15, 15))])
+    c = checks(meshcheck.check(t, BED))
+    assert "overlapping_shells" in c
+    assert "thin_walls" not in c and "narrow_gaps" not in c
+
+
+def test_self_intersection_in_one_shell():
+    t = box(hi=(10, 10, 10)).copy()
+    corner = np.all(np.isclose(t, [10, 10, 10]), axis=2)
+    t[corner] = [-5, -5, 4]  # drag a corner through the opposite faces
+    assert "self_intersecting" in checks(meshcheck.check(t, BED))
+
+
+def test_point_contact_tipping_and_warping():
+    v = np.array([[0, 0, 0], [-5, -5, 10], [5, -5, 10], [5, 5, 10], [-5, 5, 10]], float)
+    pyramid = v[np.array([(0, 2, 1), (0, 3, 2), (0, 4, 3), (0, 1, 4), (1, 2, 3), (1, 3, 4)])]
+    r = meshcheck.check(pyramid, BED)
+    assert r["watertight"] and "bed_contact" in checks(r)
+    assert "tipping" in checks(meshcheck.check(box(hi=(5, 5, 50)), BED))
+    assert "tipping" not in checks(meshcheck.check(box(hi=(20, 20, 50)), BED))
+    long = box(hi=(150, 20, 5))
+    assert "warping" in checks(meshcheck.check(long, BED, material="ABS"))
+    assert "warping" not in checks(meshcheck.check(long, BED, material="PLA"))
+    assert "warping" not in checks(meshcheck.check(long, BED))
