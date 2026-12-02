@@ -30,6 +30,7 @@ from agentslicer.render import filaments as rfilaments
 from agentslicer.render import gcode as rgcode
 from agentslicer.render import preview as rpreview
 from agentslicer.slicer import layout
+from agentslicer.slicer import meshcheck
 from agentslicer.slicer import orca
 from agentslicer.slicer import orca_choices
 from agentslicer.slicer import project
@@ -46,7 +47,7 @@ mcp = MCPServer(
     name="agentslicer",
     instructions=(
         "Slice 3D models with OrcaSlicer and control a Bambu Lab printer on the local network. "
-        "Typical flow: list_profiles -> slice (returns preview images: always show them to the user) -> analyze_print + preview (look for bridges, "
+        "Typical flow: list_profiles -> check_model (mesh lint: read its errors and warnings to the user) -> slice (returns preview images: always show them to the user) -> analyze_print + preview (look for bridges, "
         "overhangs, missing supports; read the slice's `used` block back to the user) -> list_printers (printers connected in OrcaSlicer) -> printer_status -> camera_frame (check the bed is "
         "empty) -> ask the user -> start_print. Never start a print, or send anything that heats "
         "or moves the printer, without the user's explicit OK in this conversation. "
@@ -590,9 +591,45 @@ def analyze_print(file: str, plate: int = 1) -> dict:
     length, filament_mm and filament_g (null when the file gives no density). It counts
     printed moves only, not what is purged at a change. filament_changes is how often
     the print switches filament, and filament_change_layers the layers where it does
-    (1-based ranges). A single-colour print has one filament and 0 changes."""
+    (1-based ranges). A single-colour print has one filament and 0 changes.
+    solid_infill_warning appears when the inside prints mostly as solid infill instead
+    of sparse infill (100% density, regions too small or thin for infill, heavy shells):
+    read its text to the user."""
     file = Path(file)
-    return rpreview.analyze(rgcode.load(file, plate), rfilaments.read(file, plate))
+    text = rgcode.read_gcode(file, plate)
+    out = rpreview.analyze(rgcode.parse(text), rfilaments.read(file, plate))
+    settings = dict(re.findall(r"^; (\w+) = (.*)$", text, re.M))
+    if solid := meshcheck.solid_check(out["features"], settings):
+        out["solid_infill_warning"] = solid
+    return out
+
+
+@mcp.tool(annotations=READ)
+@_readable
+def check_model(models: list[str], machine: str | None = None) -> dict:
+    """Lint models before slicing: geometry problems that make a slice fail or print wrong.
+
+    models: STL/OBJ/3MF paths (a 3MF gives one entry per object). Per part: triangle
+    count, size_mm, volume_cm3 (null unless watertight), shells, watertight, ok (no
+    errors) and issues, each {severity: error|warning|info, check, text}. Checks:
+    open_edges (holes), non_manifold_edges, flipped_faces, inside_out, nested_shells
+    (an inner shell facing outward prints walls and solid skin instead of infill),
+    floating_shells (pieces starting above the bed), tiny (wrong unit?), thin (under
+    0.8 mm), too_big / too_tall for the machine's bed. Read every error and warning
+    to the user before slicing. machine: default as in slice. Thin walls inside a part
+    are not measured; whether the inside prints as infill is analyze_print's
+    solid_infill_warning, after slicing."""
+    parts = layout.read_parts([Path(m) for m in models])
+    chosen = orca_choices.resolve_machine(machine)
+    bed = _machine_bed(chosen["value"])
+    height = orca.profile_value("machine", chosen["value"], "printable_height")
+    try:
+        height = float(height) if height else None
+    except (TypeError, ValueError):
+        height = None
+    out = [{"model": p.model, "name": p.name, **meshcheck.check(p.tris, bed, height)}
+           for p in parts]
+    return {"machine": chosen, "ok": all(p["ok"] for p in out), "parts": out}
 
 
 @mcp.tool(annotations=READ)

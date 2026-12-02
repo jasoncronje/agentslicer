@@ -172,7 +172,11 @@ there; that one is the default for every tool. With more than one:
    (`model_warnings`), and a 3MF with a negative part is refused: slice that
    one with `arrange="orca"` or `"off"` instead.
    Check the plate view before printing.
-6. **Supports.** Never tell the user a part "doesn't need support" from
+6. **Lint the model.** Before the first slice of a new model, run
+   `check_model(models)` and read every error and warning to the user (holes,
+   inside-out faces, nested shells, floating pieces, wrong unit, too big). Don't
+   slice past an error without the user's OK.
+6b. **Supports.** Never tell the user a part "doesn't need support" from
    overhang counts in `analyze_print`; they can't show that. Orca's own check is
    authoritative. If `slice` returns `needs_support: true` (Orca's own check found
    floating regions, a cantilever or large overhangs with support off), never
@@ -180,7 +184,8 @@ there; that one is the default for every tool. With more than one:
    `overrides={"enable_support": "1"}` (or re-orient) and show the new preview.
    Also read every `orca_warnings` entry and pass it on.
 7. Check the result: `analyze_print` (bridge, overhang and support layers,
-   first layer footprint, seams) and `preview` (iso, top, plate, or a single layer). Fix problems with
+   first layer footprint, seams; a `solid_infill_warning` means the inside prints
+   solid instead of as infill: read its text to the user and fix the cause) and `preview` (iso, top, plate, or a single layer). Fix problems with
    overrides and slice again rather than printing a known-bad slice.
 8. `plan_ams_mapping` to show which spool each filament will use; resolve any
    warning (no matching type, colour far off, spool under 10%, a spool that
