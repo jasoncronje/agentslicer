@@ -297,3 +297,68 @@ support_top_z_distance, support_interface_spacing.
   explanation is known: give the user the `code`, don't guess its meaning.
 - `clear_error` only dismisses the error message; it does not resume a paused
   print. Use `resume_print` for that.
+
+## Upload times out: send the file over HTTP instead
+
+**Symptom:** `start_print` fails before starting with `TimeoutError: ... The
+handshake operation timed out`, and retries fail the same way, while
+`printer_status`, `chamber_light` and `camera_frame` still work. The printer's
+FTPS upload service (port 990) has frozen: the port accepts connections but
+never answers. It stayed frozen for a week on a P2S.
+
+**Don't ask the user to restart the printer.** Use this route straight away,
+after the usual checks (bed and plate on camera, AMS plan) and the user's OK
+for this job. It worked every time it was tried (P2S, Dec 2026).
+
+The printer can download the job itself: send the same `project_file` command
+`start_print` sends, with an `http://` URL on this computer in place of
+`ftp://`. This computer and the printer must be on the same LAN.
+
+1. Serve the sliced file from an empty scratch folder. Keep the `.gcode.3mf`
+   ending:
+   `cp FILE.gcode.3mf DIR/ && cd DIR && python3 -m http.server 8765 --bind 0.0.0.0`
+   (in the background). This computer's LAN IP: `ipconfig getifaddr en0` on a
+   Mac.
+2. Send the command through agentslicer's own printer connection:
+   `uvx --from agentslicer@0.2.0 python -I send.py DIR/NAME.gcode.3mf http://IP:8765 LayerDaddy 1`
+
+   ```python
+   # send.py FILE BASE_URL PRINTER PLATE
+   import hashlib, sys
+   from pathlib import Path
+   from agentslicer.server import _printer, plan_ams_mapping
+   from agentslicer.bridge.ams import tray_address
+   from agentslicer.bridge.bambu import bed_type_of, job_name
+   f, base, printer, plate = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+   plan = plan_ams_mapping(str(f), plate=plate, printer=printer)
+   assert not plan["warnings"], plan["warnings"]   # same rule as start_print
+   mapping = [m["tray_index"] for m in plan["mapping"]]
+   ack = _printer(printer).request({"print": {
+       "sequence_id": "0", "command": "project_file",
+       "param": f"Metadata/plate_{plate}.gcode",
+       "file": f.name, "url": f"{base}/{f.name}",
+       "subtask_name": job_name(f), "project_id": "0", "profile_id": "0",
+       "task_id": "0", "subtask_id": "0",
+       "md5": hashlib.md5(f.read_bytes()).hexdigest().upper(), "cfg": "0",
+       "timelapse": False, "bed_type": bed_type_of(f), "bed_leveling": False,
+       "auto_bed_leveling": 2, "extrude_cali_flag": 2, "flow_cali": False,
+       "nozzle_offset_cali": 2, "vibration_cali": False, "layer_inspect": True,
+       "use_ams": True, "ams_mapping": mapping,
+       "ams_mapping2": [tray_address(s) for s in mapping]}},
+       wait_for=lambda d: d.get("print", {}).get("command") == "project_file"
+                          and "result" in d["print"], timeout=30)
+   print(ack["print"].get("result"), ack["print"].get("reason"))
+   ```
+
+   Every field except `url` is what `start_print` sends (2 = "auto" for the
+   calibrations, as Orca's defaults). Use the user's timelapse and calibration
+   choices if they differ.
+3. Check: the script prints `SUCCESS`, the server log shows a `HEAD` and a
+   `GET ... 200` from the printer's IP, and `printer_status` says `RUNNING`.
+4. Stop the server once the `GET` is done (`lsof -ti tcp:8765 -sTCP:LISTEN |
+   xargs kill`), and delete the copy.
+5. This route skips `start_print`'s checks and watcher: check the file was
+   sliced for this printer and nozzle yourself, and call `start_monitoring`.
+
+Not yet tried: a plan that uses the external spool, and a macOS firewall that
+blocks the printer's download (then no `GET` appears in the log).

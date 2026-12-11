@@ -194,6 +194,14 @@ Fix these before adding features. All five were built on 2026-11-30; see each it
 - **Problem:** it mentions thin-wall checks in `analyze_print`, "`clear_error` with resume" and raw moves. None exist.
 - **Fix:** remove them, or build them (resume comes with item 13).
 
+### 18b. `start_print` can't print when the printer's FTPS upload freezes
+
+- **Status:** proposal. Manual workaround documented in the skill ("Upload times out: send the file over HTTP instead").
+- **Type:** feature
+- **Where:** `agentslicer/bridge/bambu.py`, `print_file`, `upload`, `start_print`
+- **Problem:** on a P2S (Dec 2026) the FTPS service on port 990 froze for over a week: TCP connects, the TLS handshake never answers, while MQTT and the camera keep working. `start_print` fails with a handshake timeout every time.
+- **Fix (proposal):** when the upload times out, serve the file from a short-lived HTTP server on the LAN interface that reaches the printer, send `project_file` with that `http://` URL, wait for the printer's `GET`, then stop the server. Keep every check `start_print` runs today. Worked by hand 5 times on the P2S; untested on other models, and needs a clear error when a firewall blocks the download.
+
 ## Tier 3: the features most users will hit
 
 ### 19. Scale, mirror and orientation
