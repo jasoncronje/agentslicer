@@ -30,6 +30,14 @@ with tempfile.TemporaryDirectory() as tmp:
     print("ams:", p["ams_mapping"], p["warnings"])
     assert p["ok"] and p["ams_mapping"] == [0], p
 
+    # External spool: Orca sends one entry per filament preset, -1 in ams_mapping and
+    # ams_id 255 / slot_id 0 in ams_mapping2. Empty lists make the P2S pause at
+    # "Changing filament" with 07FF8012 (failed to get AMS mapping table).
+    from agentslicer.bridge import guards
+    ext = guards.choose_ams(Path(r["file"]), report, external_spool=True)
+    assert ext == {"use_ams": False, "ams_mapping": [-1],
+                   "ams_mapping2": [{"ams_id": 255, "slot_id": 0}], "plan": None}, ext
+
     # Setting a slot: Orca's ams_filament_setting payload; P2S reports the external spool as vir_slot
     vir = {"print": {"vir_slot": [{"id": "255", "tray_type": "TPU", "tag_uid": "0000000000000000"}]}}
     assert ams.find_tray(vir, None, True)[2]["tray_type"] == "TPU"
